@@ -3,7 +3,7 @@ import logging
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any, Mapping
 
 import stripe
@@ -42,7 +42,6 @@ class StripeBillingProvider:
 
     def catalog_price(self, price_id: str) -> Mapping[str, Any]:
         return _retrieve_catalog_price(price_id, int(monotonic() // 60))
-
 
     def create_customer(
         self,
@@ -83,20 +82,30 @@ class StripeBillingProvider:
         if product_code in {"rubrica_intermediate", "rubrica_team"}:
             parameters["tax_id_collection"] = {"enabled": True}
             parameters["customer_update"] = {"name": "auto", "address": "auto"}
+        started = perf_counter()
+        phase = "reconcile"
         try:
             reusable, latest_id = self._reconcile_checkout(customer_id, tenant_id, price_id)
+            reconciled = perf_counter()
             if reusable:
+                logger.info("Stripe checkout reused reconcile_ms=%.1f", (reconciled - started) * 1000)
                 return ProviderSession(url=reusable)
+            phase = "create"
             key = sha256(f"fixed-price:{tenant_id}:{customer_id}:{price_id}:{latest_id}".encode()).hexdigest()
             checkout = stripe.checkout.Session.create(**parameters, idempotency_key=f"rubrica-checkout-{key}")
+            logger.info(
+                "Stripe checkout created reconcile_ms=%.1f create_ms=%.1f",
+                (reconciled - started) * 1000, (perf_counter() - reconciled) * 1000,
+            )
         except CheckoutConflictError:
             raise
         except stripe.CardError as exc:
             raise CheckoutConflictError("The payment method was declined") from exc
         except Exception as exc:
             logger.warning(
-                "Stripe checkout failed category=%s status=%s request_id=%s",
-                type(exc).__name__, getattr(exc, "http_status", None), getattr(exc, "request_id", None),
+                "Stripe checkout failed phase=%s elapsed_ms=%.1f category=%s status=%s request_id=%s",
+                phase, (perf_counter() - started) * 1000, type(exc).__name__,
+                getattr(exc, "http_status", None), getattr(exc, "request_id", None),
             )
             raise BillingProviderError(
                 "Stripe checkout could not be opened"

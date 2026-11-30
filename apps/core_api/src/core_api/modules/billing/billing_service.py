@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
@@ -65,6 +66,7 @@ from shared_kernel.time.datetime_service import DateTimeService
 
 
 logger = logging.getLogger(__name__)
+_catalog_workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="stripe-catalog")
 
 
 class BillingService:
@@ -110,25 +112,33 @@ class BillingService:
 
         currency = billing_currency_for_country(country)
         provider = StripeBillingProvider()
-        prices = []
+        requests = []
         for product_code in self.PLAN_FILE_LIMITS:
             for interval in ("month", "year"):
                 try:
                     price_id = self._price_for_currency(currency, product_code, interval)
-                    price = provider.catalog_price(price_id)
-                except (WorkflowError, stripe.StripeError):
+                except WorkflowError:
                     continue
-                recurring = price.get("recurring") or {}
-                amount = price.get("unit_amount")
-                if (
-                    price.get("active") and price.get("currency") == currency.lower()
-                    and type(amount) is int and amount >= 0
-                    and recurring.get("interval") == interval and recurring.get("interval_count") == 1
-                ):
-                    prices.append(BillingPlanPriceRead(
-                        product_code=product_code, billing_interval=interval,
-                        currency=currency, unit_amount=amount,
-                    ))
+                request = _catalog_workers.submit(provider.catalog_price, price_id)
+                requests.append((product_code, interval, request))
+
+        prices = []
+        for product_code, interval, request in requests:
+            try:
+                price = request.result()
+            except stripe.StripeError:
+                continue
+            recurring = price.get("recurring") or {}
+            amount = price.get("unit_amount")
+            if (
+                price.get("active") and price.get("currency") == currency.lower()
+                and type(amount) is int and amount >= 0
+                and recurring.get("interval") == interval and recurring.get("interval_count") == 1
+            ):
+                prices.append(BillingPlanPriceRead(
+                    product_code=product_code, billing_interval=interval,
+                    currency=currency, unit_amount=amount,
+                ))
         return prices
 
     def initialize(self, tenant_id: UUID, subject: str) -> BillingAccountRead:
