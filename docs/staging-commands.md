@@ -54,3 +54,7 @@ Estes comandos operam apenas sobre a instância local de Observability na porta 
 - `make observability-staging-ensure` — valida ingestão e consulta em modo somente leitura.
 - `make observability-staging-test` — testa a integração e confirma a rejeição de credenciais e escopos inválidos.
 - `make observability-staging-evidence` — grava evidência sanitizada em `.runtime`.
+
+## Testes automatizados
+
+- `make staging-test` — executa as suítes completas do backend e do frontend a partir dos commits atuais. Usa Docker com PostgreSQL e Redis descartáveis. O frontend deve estar em `../rubrica-front`. Use `FRONTEND_DIR=/caminho/rubrica-front` para outro checkout.

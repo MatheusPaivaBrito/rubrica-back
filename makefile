@@ -91,6 +91,10 @@ help:
 	@echo "  make production-status        Exibe o estado dos serviços"
 	@echo "  make production-provider-check Verifica providers seguros"
 
+.PHONY: staging-test
+staging-test:
+	env -i PATH="$(PATH)" HOME="$(HOME)" bash toolbox/operations/staging_qa.sh "$(FRONTEND_DIR)"
+
 staging-help:
 	@sed -e 's/^#\{1,3\} //' -e 's/`//g' docs/staging-commands.md
 
