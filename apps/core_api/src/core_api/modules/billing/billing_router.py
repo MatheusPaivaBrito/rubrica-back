@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, Header, Request, status
+from starlette.concurrency import run_in_threadpool
 from uuid import UUID
 
 from core_api.infrastructure.auth_context import AuthContext, require_permission
@@ -49,7 +50,7 @@ async def initialize_account(tenant_id: UUID, context: AuthContext = Depends(req
 
 
 @router.post("/tenants/{tenant_id}/account/sync", response_model=BillingAccountRead)
-async def synchronize_account(
+def synchronize_account(
     tenant_id: UUID,
     context: AuthContext = Depends(require_permission("documents:write")),
 ) -> BillingAccountRead:
@@ -57,7 +58,7 @@ async def synchronize_account(
 
 
 @router.post("/tenants/{tenant_id}/checkout", response_model=BillingCheckoutRead)
-async def create_checkout(
+def create_checkout(
     tenant_id: UUID,
     payload: BillingCheckoutCreate,
     context: AuthContext = Depends(require_permission("documents:write")),
@@ -66,7 +67,7 @@ async def create_checkout(
 
 
 @router.post("/tenants/{tenant_id}/branches/{review_id}/checkout", response_model=BillingCheckoutRead)
-async def create_branch_checkout(
+def create_branch_checkout(
     tenant_id: UUID,
     review_id: UUID,
     context: AuthContext = Depends(require_permission("documents:write")),
@@ -77,7 +78,7 @@ async def create_branch_checkout(
 
 
 @router.post("/tenants/{tenant_id}/subscription-management", response_model=BillingPortalRead)
-async def open_subscription_management(
+def open_subscription_management(
     tenant_id: UUID,
     context: AuthContext = Depends(require_permission("documents:write")),
 ) -> BillingPortalRead:
@@ -85,7 +86,7 @@ async def open_subscription_management(
 
 
 @router.post("/tenants/{tenant_id}/portal", response_model=BillingPortalRead)
-async def create_portal(
+def create_portal(
     tenant_id: UUID,
     payload: BillingPlanChangeCreate,
     context: AuthContext = Depends(require_permission("documents:write")),
@@ -112,7 +113,7 @@ async def quote_seats(
 @router.post(
     "/tenants/{tenant_id}/seat-change", response_model=BillingSeatChangeRead
 )
-async def change_seats(
+def change_seats(
     tenant_id: UUID,
     payload: BillingSeatChangeCreate,
     context: AuthContext = Depends(require_permission("documents:write")),
@@ -130,4 +131,5 @@ async def stripe_webhook(
     request: Request,
     stripe_signature: str = Header(alias="Stripe-Signature"),
 ) -> BillingWebhookRead:
-    return billing_service.receive_webhook(await request.body(), stripe_signature)
+    payload = await request.body()
+    return await run_in_threadpool(billing_service.receive_webhook, payload, stripe_signature)
