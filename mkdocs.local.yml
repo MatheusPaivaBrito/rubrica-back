@@ -17,6 +17,7 @@ nav:
   - Início: index.md
   - Contas de desenvolvimento: test-accounts.md
   - Comandos de staging: staging-commands.md
+  - Gerador de CPF e CNPJ: gerador-cpf-cnpj.md
   - Arquitetura: architecture.md
   - Operação:
       - Produção: production.md
@@ -37,3 +38,4 @@ extra_css:
   - assets/local_accounts.css
 extra_javascript:
   - assets/local_accounts.js
+  - assets/test_document_generator.js

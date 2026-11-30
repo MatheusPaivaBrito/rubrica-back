@@ -74,3 +74,18 @@ body { background: var(--md-default-bg-color); }
   .seed-command { align-items: stretch; flex-direction: column; }
   .seed-command button { width: 100%; }
 }
+
+.test-document-generator {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .55rem;
+  margin-block: 1rem;
+}
+
+.test-document-generator input {
+  padding: .45rem .6rem;
+  border: 1px solid var(--md-default-fg-color--lighter);
+  border-radius: .25rem;
+  font-variant-numeric: tabular-nums;
+}

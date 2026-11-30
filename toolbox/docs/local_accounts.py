@@ -11,6 +11,7 @@ from toolbox.seeds.scenario_pdf import scenario_pdf
 
 
 DOCUMENT_ROUTES = {
+    "test-document-generator.md": "gerador-cpf-cnpj.md",
     "staging-commands.md": "staging-commands.md",
     "ARCHITECTURE.md": "architecture.md",
     "PRODUCTION_MVP_SETUP.md": "production.md",
@@ -137,6 +138,7 @@ def main() -> None:
     source_assets = Path("toolbox/docs/assets")
     copyfile(source_assets / "local_accounts.css", assets / "local_accounts.css")
     copyfile(source_assets / "local_accounts.js", assets / "local_accounts.js")
+    copyfile(source_assets / "test_document_generator.js", assets / "test_document_generator.js")
     copyfile(
         Path("../rubrica-web/public/icons/rubrica-brand/source/rubrica-lockup-primary.png"),
         assets / "rubrica-logo.png",
@@ -152,6 +154,7 @@ def main() -> None:
         "Documentação técnica e referências locais em um único lugar.\n\n"
         "- [Contas de desenvolvimento](test-accounts.md)\n"
         "- [Comandos de staging](staging-commands.md)\n"
+        "- [Gerador de CPF e CNPJ](gerador-cpf-cnpj.md)\n"
         "- [Arquitetura](architecture.md)\n"
         "- [Preparação de produção](production.md)\n"
         "- [Carimbo do tempo SERPRO](serpro-timestamp.md)\n"
