@@ -10,7 +10,7 @@ from typing import Callable, Iterator
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from botocore.exceptions import BotoCoreError, ClientError
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, false, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from core_api.infrastructure.database.connection import SessionLocal
@@ -31,10 +31,11 @@ from core_api.modules.signature_request.signature_request_entity import AuditEve
 from core_api.modules.signature_request.notification_client import send_signature_invitation
 from core_api.modules.signature_request.identity_client import IdentitySummary, identity_summary
 from core_api.modules.signature_request.signed_pdf import _stamp_locale_for_country, canonical_json, evidence_sha256, generate_signed_pdf
-from core_api.modules.signature_request.workflow_schema import AuditEventRead, ClientEvidence, GeolocationEvidence, ParticipantRole, ReopenSignatureRequest, RequestStatus, SignatureEvidenceRead, SignatureMode, SignatureRequestCreate, SignatureRequestRead, SignerContactRead, SignerCreate, SignerRead, SignerStatus, SigningLinkRead, SigningRead, StampConfiguration, StampCustomization, StampPosition
+from core_api.modules.signature_request.workflow_schema import AuditEventRead, ClientEvidence, GeolocationEvidence, ParticipantRole, ReopenSignatureRequest, RequestStatus, SignatureEvidenceRead, SignatureMode, SignatureRequestCreate, SignatureRequestRead, SignerContactRead, SignerCreate, SignerRead, SignerRepresentativeRead, SignerStatus, SigningLinkRead, SigningRead, StampConfiguration, StampCustomization, StampPosition
 from core_api.modules.signature_request.workflow_service import WorkflowError
 from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
 from core_api.modules.tenant.tenant_service import tenant_service
+from core_api.modules.tenant.user_client import resolve_signing_profiles
 from shared_kernel.time.datetime_service import DateTimeService
 
 
@@ -482,6 +483,47 @@ class DatabaseSignatureWorkflowService:
             self._require_request_access(db, request, actor_id, allow_export=True)
             return self._request_read(db, request)
 
+    @staticmethod
+    def _representatives(tenant_id: UUID):
+        return select(TenantMemberEntity).where(
+            TenantMemberEntity.tenant_id == tenant_id,
+            TenantMemberEntity.status == "active",
+            TenantMemberEntity.role.in_(("admin", "member")),
+            TenantMemberEntity.deleted_at.is_(None),
+        )
+
+    def list_signer_representatives(self, request_id: str, actor_id: str) -> list[SignerRepresentativeRead]:
+        with SessionLocal() as db:
+            request = self._request(db, request_id)
+            self._require_request_access(db, request, actor_id, write=True)
+            if request.status != RequestStatus.DRAFT.value:
+                return []
+            document = self._document(db, str(request.document_id))
+            tenant = db.get(TenantEntity, document.tenant_id)
+            if tenant is None or tenant.kind != "business" or not billing_service.business_features_enabled(db, tenant.id):
+                return []
+            already_added = select(SignerEntity.id).where(
+                SignerEntity.signature_request_id == request.id,
+                SignerEntity.email == TenantMemberEntity.auth_user_id,
+                SignerEntity.deleted_at.is_(None),
+            ).exists()
+            members = [
+                (member.id, member.tenant_id, member.auth_user_uuid, member.auth_user_id)
+                for member in db.scalars(self._representatives(tenant.id).where(
+                    TenantMemberEntity.auth_user_uuid.is_not(None), ~already_added,
+                ).order_by(TenantMemberEntity.auth_user_id))
+            ]
+        profiles = resolve_signing_profiles([user_id for _, _, user_id, _ in members])
+        options = []
+        for member_id, tenant_id, user_id, email in members:
+            profile = profiles.get(user_id)
+            if profile is not None and profile[0].lower() == email.lower():
+                options.append(SignerRepresentativeRead(
+                    member_id=member_id, tenant_id=tenant_id, email=email,
+                    name=(profile[1] or email).strip()[:180] or email[:180],
+                ))
+        return options
+
     def add_signer(self, request_id: str, payload: SignerCreate, actor_id: str) -> SignerRead:
         token = token_urlsafe(32)
         with SessionLocal.begin() as db:
@@ -490,6 +532,7 @@ class DatabaseSignatureWorkflowService:
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Signers can only be added to a draft request", 409)
             email = payload.email.lower()
+            name = payload.name
             representation_snapshot = None
             if payload.participant_role == ParticipantRole.CORPORATE_SEAL:
                 raise WorkflowError("Corporate seal requires a configured organizational credential provider", 409)
@@ -502,17 +545,24 @@ class DatabaseSignatureWorkflowService:
                     raise WorkflowError("Company representation requires a business tenant", 409)
                 if not billing_service.business_features_enabled(db, tenant.id):
                     raise WorkflowError("A Professional or Team plan is required for company representation", 403)
-                member = db.scalar(
-                    select(TenantMemberEntity).where(
-                        TenantMemberEntity.tenant_id == tenant.id,
-                        TenantMemberEntity.auth_user_id == email,
-                        TenantMemberEntity.status == "active",
-                        TenantMemberEntity.role.in_(["admin", "member"]),
-                        TenantMemberEntity.deleted_at.is_(None),
+                representatives = self._representatives(tenant.id)
+                if payload.representative_member_id is None:
+                    representatives = representatives.where(TenantMemberEntity.auth_user_id == email)
+                else:
+                    representatives = representatives.where(
+                        TenantMemberEntity.id == payload.representative_member_id,
+                        TenantMemberEntity.auth_user_uuid.is_not(None),
                     )
-                )
+                member = db.scalar(representatives.with_for_update())
                 if member is None:
                     raise WorkflowError("The representative must be an active authorized tenant member", 422)
+                if payload.representative_member_id is not None:
+                    email = member.auth_user_id
+                    user_id = member.auth_user_uuid
+                    profile = resolve_signing_profiles([user_id]).get(user_id)
+                    if profile is None or profile[0].lower() != email.lower():
+                        raise WorkflowError("The representative account is inactive or no longer matches the member", 422)
+                    name = (profile[1] or email).strip()[:180] or email[:180]
                 representation_snapshot = tenant_service.issuer_snapshot(tenant) | {
                     "representative_role": member.role,
                     "authorization_status": "active_membership",
@@ -521,7 +571,7 @@ class DatabaseSignatureWorkflowService:
             item = SignerEntity(
                 signature_request_id=request.id,
                 auth_user_id=email,
-                name=payload.name,
+                name=name,
                 email=email,
                 preferred_locale=payload.preferred_locale,
                 signing_token_hash=sha256(token.encode()).hexdigest(),
@@ -637,8 +687,22 @@ class DatabaseSignatureWorkflowService:
     def list_signer_contacts(self, tenant_id: UUID, actor_id: str, query: str = "") -> list[SignerContactRead]:
         search = query.strip().lower()
         with SessionLocal() as db:
-            tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member"})
-            statement = select(SignerEntity).join(SignatureRequestEntity, SignatureRequestEntity.id == SignerEntity.signature_request_id).join(DocumentEntity, DocumentEntity.id == SignatureRequestEntity.document_id).where(DocumentEntity.tenant_id == tenant_id, SignerEntity.deleted_at.is_(None)).order_by(SignerEntity.created_at.desc())
+            member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member"})
+            statement = (
+                select(SignerEntity)
+                .join(SignatureRequestEntity, SignatureRequestEntity.id == SignerEntity.signature_request_id)
+                .join(DocumentEntity, DocumentEntity.id == SignatureRequestEntity.document_id)
+                .join(TenantMemberEntity, TenantMemberEntity.id == member.id)
+                .where(
+                    DocumentEntity.tenant_id == tenant_id,
+                    DocumentEntity.deleted_at.is_(None),
+                    SignatureRequestEntity.deleted_at.is_(None),
+                    SignerEntity.deleted_at.is_(None),
+                    SignerEntity.participant_role == ParticipantRole.EXTERNAL_SIGNER.value,
+                    self._document_read_scope(actor_id.lower(), false()),
+                )
+                .order_by(SignerEntity.created_at.desc())
+            )
             contacts: list[SignerContactRead] = []
             seen: set[str] = set()
             for signer in db.scalars(statement).all():

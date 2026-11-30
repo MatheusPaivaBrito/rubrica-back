@@ -120,6 +120,7 @@ class SignerCreate(BaseModel):
     token_ttl_seconds: int = Field(default=604800, ge=300, le=2592000)
     participant_role: ParticipantRole = ParticipantRole.EXTERNAL_SIGNER
     represented_tenant_id: UUID | None = None
+    representative_member_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_representation(self) -> "SignerCreate":
@@ -127,6 +128,8 @@ class SignerCreate(BaseModel):
             ParticipantRole.COMPANY_REPRESENTATIVE,
             ParticipantRole.CORPORATE_SEAL,
         }
+        if self.representative_member_id is not None and self.participant_role != ParticipantRole.COMPANY_REPRESENTATIVE:
+            raise ValueError("representative_member_id requires company representation")
         if represents_company != (self.represented_tenant_id is not None):
             raise ValueError("represented_tenant_id is required only for company representation")
         return self
@@ -155,6 +158,13 @@ class SignerRead(BaseModel):
 
 class SignerSignatureModeUpdate(BaseModel):
     signature_mode: SignatureMode
+
+
+class SignerRepresentativeRead(BaseModel):
+    member_id: UUID
+    tenant_id: UUID
+    email: str
+    name: str
 
 
 class SignerContactRead(BaseModel):

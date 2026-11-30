@@ -14,7 +14,7 @@ from auth_api.modules.users.user_entity import UserEntity
 from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
 from auth_api.modules.users.user_identifier_service import InvalidIdentifierError, add_identifier, validate_identifier
 from hmac import compare_digest, new as hmac_new
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from uuid import UUID
 from auth_api.modules.users.user_schema import (
     UserCreate,
@@ -40,6 +40,14 @@ class InternalIdentityMatch(BaseModel):
 class InternalUserResolve(BaseModel):
     user_id: UUID
     email: str
+
+
+class InternalProfileLookup(BaseModel):
+    user_ids: list[UUID] = Field(min_length=1, max_length=100)
+
+
+class InternalSigningProfile(InternalUserResolve):
+    name: str | None = None
 
 
 @router.post("/internal/invite", response_model=InternalMemberInvitationResult, include_in_schema=False)
@@ -105,6 +113,31 @@ async def internal_user_resolve(
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
         return InternalUserResolve(user_id=user.id, email=user.email)
+
+
+@router.post("/internal/signing-profiles", response_model=list[InternalSigningProfile], include_in_schema=False)
+def internal_signing_profiles(
+    payload: InternalProfileLookup,
+    x_rubrica_service: str | None = Header(default=None),
+    x_rubrica_service_key: str | None = Header(default=None),
+) -> list[InternalSigningProfile]:
+    from auth_api.infrastructure.settings import settings
+    from shared_kernel.security.service_tokens import verify_service_token
+
+    if (
+        x_rubrica_service != "core_api"
+        or not settings.CORE_INTERNAL_SERVICE_KEY
+        or not verify_service_token(x_rubrica_service_key or "", settings.CORE_INTERNAL_SERVICE_KEY)
+    ):
+        raise HTTPException(status_code=403, detail="Service authentication failed")
+    with SessionLocal() as database:
+        users = database.scalars(select(UserEntity).where(
+            UserEntity.id.in_(payload.user_ids),
+            UserEntity.deleted_at.is_(None),
+            UserEntity.is_active.is_(True),
+            UserEntity.email_verified.is_(True),
+        ))
+        return [InternalSigningProfile(user_id=user.id, email=user.email, name=user.name) for user in users]
 
 
 @router.post("/internal/identity-match", include_in_schema=False)

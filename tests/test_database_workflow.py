@@ -3843,3 +3843,162 @@ def test_qa1000_existing_request_management_requires_a_current_write_role(
         assert saved.placements == configuration.placements
         assert saved.signer_signature_modes == {}
     assert case.workflow.cancel_request(request.id, case.owner).status == RequestStatus.CANCELLED
+
+
+def _as_signer_workspace_user(case, actor, operation, /, *args, **kwargs):
+    context = auth_context._active_auth_context.get()
+    try:
+        auth_context.AuthContext(
+            subject=actor, user_id=str(case.registered_users[actor]),
+            roles=frozenset(), permission_keys=frozenset(),
+        )
+        return operation(*args, **kwargs)
+    finally:
+        auth_context._active_auth_context.set(context)
+
+
+@pytest.fixture
+def representative_draft(storage_workspaces, monkeypatch):
+    from toolbox.seeds.staging_workspace_scenarios import _fixture_cnpj
+
+    case = storage_workspaces
+    case.registered_users = {}
+    with SessionLocal.begin() as db:
+        tenant = db.get(TenantEntity, case.tenant_id)
+        encrypted, lookup, masked = protect_cnpj(_fixture_cnpj(case.tenant_id.int % 1_000_000))
+        tenant.kind = "business"
+        tenant.legal_name = tenant.name
+        tenant.registration_country = "BR"
+        tenant.registration_type = "BR_CNPJ"
+        tenant.registration_value_encrypted = encrypted
+        tenant.registration_lookup_hmac = lookup
+        tenant.registration_masked = masked
+        for email in (case.owner, case.member):
+            member = _qa_membership(db, case.tenant_id, email)
+            member.auth_user_uuid = case.registered_users[email] = uuid4()
+            if email == case.member:
+                member.sign_company_only = True
+                member.document_scope = "own"
+        selected = _qa_membership(db, case.tenant_id, case.member)
+        case.member_id, case.member_user_id = selected.id, selected.auth_user_uuid
+        foreign = _qa_membership(db, case.foreign_id, case.foreign)
+        foreign.auth_user_uuid = case.registered_users[case.foreign] = uuid4()
+        case.foreign_member_id = foreign.id
+        for role, status, registered in (
+            ("member", "active", True),
+            ("auditor", "active", True),
+            ("member", "suspended", True),
+            ("member", "without_seat", True),
+            ("member", "offboarded", True),
+            ("member", "active", False),
+        ):
+            db.add(TenantMemberEntity(
+                tenant_id=case.tenant_id, auth_user_id=f"{uuid4().hex}@example.test",
+                role=role, status=status, auth_user_uuid=uuid4() if registered else None,
+            ))
+    def resolve(user_ids):
+        return {
+            user_id: (email, "Registered Representative")
+            for email, user_id in case.registered_users.items() if user_id in user_ids
+        }
+
+    monkeypatch.setattr(
+        "core_api.modules.signature_request.database_workflow_service.resolve_signing_profiles", resolve,
+    )
+    case.as_user = lambda subject, operation, *args, **kwargs: _as_signer_workspace_user(case, subject, operation, *args, **kwargs)
+    case.options = lambda request_id, actor: case.as_user(actor, case.workflow.list_signer_representatives, request_id, actor)
+    case.add_signer = lambda request_id, payload, actor: case.as_user(actor, case.workflow.add_signer, request_id, payload, actor)
+    case.contacts = lambda actor: case.as_user(actor, case.workflow.list_signer_contacts, case.tenant_id, actor)
+    document = case.as_user(case.member, case.workflow.create_document, case.payload.model_copy(update={"created_by": case.member}), case.pdf)
+    case.request = case.as_user(case.member, _qa_create_signature_request, case, document, actor=case.member)
+    return case
+
+
+def _representative_payload(case, member_id):
+    return SignerCreate(
+        name="Client supplied name", email="external@example.test",
+        participant_role="company_representative", represented_tenant_id=case.tenant_id,
+        representative_member_id=member_id,
+    )
+
+
+def test_signer_representative_picker_is_scoped_and_preserves_external_signing(representative_draft):
+    case = representative_draft
+    options = case.options(case.request.id, case.member)
+    assert {option.email for option in options} == {case.owner, case.member}
+    assert all(option.tenant_id == case.tenant_id for option in options)
+
+    representative = case.add_signer(
+        case.request.id, _representative_payload(case, case.member_id), case.member,
+    )
+    external = case.add_signer(
+        case.request.id, SignerCreate(name="External", email="external@example.test"), case.member,
+    )
+    assert representative.name == "Registered Representative"
+    assert representative.email == case.member
+    assert representative.represented_tenant_id == case.tenant_id
+    assert external.participant_role == "external_signer"
+    assert external.represented_tenant_id is None
+    assert {option.email for option in case.options(case.request.id, case.member)} == {case.owner}
+    assert [item.email for item in case.contacts(case.member)] == [external.email]
+
+
+@pytest.mark.parametrize("candidate", ["foreign", "revoked", "identity_changed"])
+def test_signer_representative_selection_is_revalidated(representative_draft, candidate):
+    case = representative_draft
+    assert case.member_id in {
+        option.member_id for option in case.options(case.request.id, case.member)
+    }
+    with SessionLocal.begin() as db:
+        if candidate == "revoked":
+            # Keep the emitter authorized while the selected representative loses access.
+            _qa_membership(db, case.tenant_id, case.member).role = "auditor"
+        elif candidate == "identity_changed":
+            _qa_membership(db, case.tenant_id, case.member).auth_user_uuid = uuid4()
+    chosen = case.foreign_member_id if candidate == "foreign" else case.member_id
+    with pytest.raises(WorkflowError) as denied:
+        case.add_signer(case.request.id, _representative_payload(case, chosen), case.owner)
+    assert denied.value.status_code == 422
+    with SessionLocal() as db:
+        assert not db.scalars(select(SignerEntity).filter_by(signature_request_id=case.request.id)).all()
+
+
+def test_signer_picker_and_memory_respect_request_and_document_permissions(representative_draft):
+    case = representative_draft
+    other_document = case.as_user(case.owner, case.workflow.create_document, case.payload, case.pdf)
+    other_request = case.as_user(case.owner, _qa_create_signature_request, case, other_document)
+    restricted_contact = "restricted@example.test"
+    case.add_signer(other_request.id, SignerCreate(name="Restricted", email=restricted_contact), case.owner)
+    for request_id, actor in ((case.request.id, case.foreign), (other_request.id, case.member)):
+        with pytest.raises(WorkflowError) as denied:
+            case.options(request_id, actor)
+        assert denied.value.status_code == 403
+    assert not case.contacts(case.member)
+    assert [contact.email for contact in case.contacts(case.owner)] == [restricted_contact]
+
+
+def test_auth_signing_profiles_are_private_and_require_active_verified_accounts(monkeypatch):
+    service_key = "synthetic-signing-profiles-test-key"
+    monkeypatch.setattr(auth_settings, "CORE_INTERNAL_SERVICE_KEY", service_key)
+    ids = [uuid4() for _ in range(4)]
+    with AuthSessionLocal.begin() as db:
+        for index, (active, verified) in enumerate(((True, True), (False, True), (True, False), (True, True))):
+            user_id = ids[index]
+            db.add(UserEntity(
+                id=user_id, email=f"{user_id.hex}@example.test", name=f"QA signing profile {index}",
+                password_hash="unused-test-password-hash", is_active=active, email_verified=verified,
+                deleted_at=DateTimeService.utc_now() if index == 3 else None,
+            ))
+    headers = {"X-Rubrica-Service": "core_api", "X-Rubrica-Service-Key": service_key}
+    payload = {"user_ids": [str(user_id) for user_id in ids]}
+    with TestClient(auth_app) as http:
+        path = "/users/internal/signing-profiles"
+        assert http.post(path, json=payload).status_code == 403
+        assert http.post(path, json=payload, headers={**headers, "X-Rubrica-Service": "other"}).status_code == 403
+        response = http.post(path, json=payload, headers=headers)
+        assert response.status_code == 200
+        assert response.json() == [{
+            "user_id": str(ids[0]), "email": f"{ids[0].hex}@example.test", "name": "QA signing profile 0",
+        }]
+        oversized = {"user_ids": [str(ids[0])] * 101}
+        assert http.post(path, json=oversized, headers=headers).status_code == 422

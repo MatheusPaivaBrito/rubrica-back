@@ -28,6 +28,31 @@ def resolve_auth_user(email: str) -> UUID:
         raise WorkflowError("Auth service is unavailable", 503) from exc
 
 
+def resolve_signing_profiles(user_ids: list[UUID]) -> dict[UUID, tuple[str, str | None]]:
+    endpoint = f"{settings.AUTH_API_URL.rstrip('/')}/users/internal/signing-profiles"
+    profiles: dict[UUID, tuple[str, str | None]] = {}
+    for index in range(0, len(user_ids), 100):
+        batch = user_ids[index:index + 100]
+        request = Request(
+            endpoint,
+            data=json.dumps({"user_ids": [str(user_id) for user_id in batch]}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Rubrica-Service": "core_api",
+                "X-Rubrica-Service-Key": settings.CORE_INTERNAL_SERVICE_KEY,
+            },
+        )
+        try:
+            with urlopen(request, timeout=3) as response:
+                for profile in json.loads(response.read()):
+                    user_id = UUID(profile["user_id"])
+                    if user_id in batch:
+                        profiles[user_id] = (profile["email"], profile.get("name"))
+        except (URLError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            raise WorkflowError("Auth service is unavailable", 503) from exc
+    return profiles
+
+
 def invite_auth_user(*, name: str, email: str, document: str, locale: str, country: str) -> UUID:
     endpoint = f"{settings.AUTH_API_URL.rstrip('/')}/users/internal/invite"
     payload = json.dumps({

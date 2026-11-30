@@ -20,6 +20,7 @@ from core_api.modules.signature_request.workflow_schema import (
     SignerContactRead,
     SigningLinkRead,
     SignerRead,
+    SignerRepresentativeRead,
     SignerSignatureModeUpdate,
     SigningRead,
     StampConfiguration,
@@ -76,8 +77,16 @@ async def list_signers(request_id: UUID, context: AuthContext = Depends(require_
     ]
 
 
+@router.get("/signature-requests/{request_id}/representatives", response_model=list[SignerRepresentativeRead], tags=["signature requests - query"])
+def list_signer_representatives(
+    request_id: UUID,
+    context: AuthContext = Depends(require_permission("signature_requests:write")),
+) -> list[SignerRepresentativeRead]:
+    return workflow_service.list_signer_representatives(str(request_id), context.subject)
+
+
 @router.post("/signature-requests/{request_id}/signers", response_model=SignerRead, status_code=status.HTTP_201_CREATED, tags=["signature requests - command"])
-async def add_signer(request_id: UUID, payload: SignerCreate, context: AuthContext = Depends(require_permission("signature_requests:write"))) -> SignerRead:
+def add_signer(request_id: UUID, payload: SignerCreate, context: AuthContext = Depends(require_permission("signature_requests:write"))) -> SignerRead:
     signer = workflow_service.add_signer(request_id, payload, context.subject)
     summary = identity_summary(signer.email)
     return signer.model_copy(update={
