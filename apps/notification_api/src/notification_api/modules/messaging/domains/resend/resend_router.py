@@ -28,12 +28,19 @@ def send_resend_email(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Service authentication failed",
         )
-    delivery = ResendEmailProvider(
+    provider = ResendEmailProvider(
         subject=payload.subject,
         idempotency_key=payload.idempotency_key,
         html=payload.html,
         inline_images=payload.inline_images,
-    ).deliver(recipient=payload.recipient, content=payload.content, media=None)
+    )
+    try:
+        delivery = provider.deliver(recipient=payload.recipient, content=payload.content, media=None)
+    except RuntimeError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Email delivery is temporarily unavailable",
+        ) from None
     return DeliveryAccepted(
         delivery_id=delivery.provider_message_id,
         channel="email",

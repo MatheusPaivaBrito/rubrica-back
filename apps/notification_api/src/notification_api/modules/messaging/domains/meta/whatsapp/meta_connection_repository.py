@@ -19,6 +19,7 @@ class MetaConnectionRepository:
         self._engine = create_engine(
             database_url or settings.DATABASE_URL,
             pool_pre_ping=True,
+            hide_parameters=True,
         )
 
     def get_by_tenant(self, tenant_id: Identifier) -> MetaWhatsappConnection | None:

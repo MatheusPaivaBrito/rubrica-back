@@ -246,3 +246,101 @@ def test_resend_http_errors_do_not_expose_raw_response(monkeypatch) -> None:
         assert "test-api-key" not in str(exc)
     else:
         raise AssertionError("Resend provider should reject an HTTP 401 response")
+
+@pytest.fixture
+def extended_resend(monkeypatch):
+    from fastapi.testclient import TestClient
+    from notification_api.main import app
+
+    monkeypatch.setattr(notification_settings, "RESEND_API_KEY", "synthetic-provider-key")
+    monkeypatch.setattr(notification_settings, "NOTIFICATION_INTERNAL_SERVICE_KEY", "synthetic-service-key")
+    headers = {"X-Rubrica-Service": "auth_api", "X-Rubrica-Service-Key": "synthetic-service-key"}
+    payload = {
+        "recipient": "qa@example.test", "subject": "Account verification",
+        "content": "Synthetic body", "idempotency_key": "verification-qa-123",
+    }
+    with TestClient(app, raise_server_exceptions=False) as http:
+        def send(service=None):
+            return http.post(
+                "/internal/providers/resend/emails", json=payload,
+                headers=headers | ({"X-Rubrica-Service": service} if service else {}),
+            )
+        yield send
+
+
+def test_qa400_dn_01_resend_retry_after_timeout_reuses_provider_key(extended_resend, monkeypatch):
+    from io import BytesIO
+
+    calls = []
+
+    def deliver(request, timeout):
+        calls.append((request.get_header("Idempotency-key"), orjson.loads(request.data), timeout))
+        if len(calls) == 1:
+            raise TimeoutError("synthetic provider timeout")
+        return BytesIO(b'{"id":"test-delivery"}')
+
+    monkeypatch.setattr("notification_api.modules.messaging.domains.resend.resend_service.urlopen", deliver)
+    initial = extended_resend()
+    retry = extended_resend()
+    assert initial.status_code == 502
+    assert retry.status_code == 202 and retry.json()["delivery_id"] == "test-delivery"
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0][0] == "verification-qa-123"
+    assert calls[0][1]["to"] == ["qa@example.test"]
+
+
+def test_qa400_dn_02_resend_rejects_an_unapproved_service_even_with_a_matching_key(extended_resend, monkeypatch):
+    def unwarranted(*_args, **_kwargs):
+        pytest.fail("Unauthorized service reached the provider")
+
+    monkeypatch.setattr("notification_api.modules.messaging.domains.resend.resend_service.urlopen", unwarranted)
+    response = extended_resend(service="unrelated_service")
+    assert response.status_code == 403
+    assert response.json()["error"]["message"] == "Service authentication failed"
+
+
+def test_qa400_dn_03_resend_missing_configuration_stops_before_transport(extended_resend, monkeypatch):
+    monkeypatch.setattr(notification_settings, "RESEND_API_KEY", None)
+
+    def unwarranted(*_args, **_kwargs):
+        pytest.fail("Missing configuration reached the provider")
+
+    monkeypatch.setattr("notification_api.modules.messaging.domains.resend.resend_service.urlopen", unwarranted)
+    response = extended_resend()
+    assert response.status_code == 502
+    assert response.json()["error"]["message"] == "Email delivery is temporarily unavailable"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"synthetic non-JSON body", id="qa400-dn-04-provider-response-invalid-json"),
+        pytest.param(b'{"status":"queued"}', id="qa400-dn-05-provider-response-without-receipt"),
+    ],
+)
+def test_extended_resend_never_accepts_an_invalid_provider_response(extended_resend, monkeypatch, body):
+    from io import BytesIO
+
+    monkeypatch.setattr(
+        "notification_api.modules.messaging.domains.resend.resend_service.urlopen",
+        lambda *_args, **_kwargs: BytesIO(body),
+    )
+    response = extended_resend()
+    assert response.status_code == 502
+    assert response.json()["error"]["message"] == "Email delivery is temporarily unavailable"
+
+
+def test_qa400_dn_06_resend_http_error_does_not_leak_provider_body(extended_resend, monkeypatch):
+    from io import BytesIO
+
+    def reject(request, _timeout=None, **_kwargs):
+        raise HTTPError(
+            url=request.full_url, code=429, msg="Rate limit", hdrs=None,
+            fp=BytesIO(b'{"message":"synthetic private provider detail"}'),
+        )
+
+    monkeypatch.setattr("notification_api.modules.messaging.domains.resend.resend_service.urlopen", reject)
+    failed = extended_resend()
+    assert failed.status_code == 502
+    assert failed.json()["error"]["message"] == "Email delivery is temporarily unavailable"
+    assert "private provider detail" not in failed.text

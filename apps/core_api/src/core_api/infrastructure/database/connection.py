@@ -31,7 +31,7 @@ class BaseEntity(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
 
-engine = create_engine(settings.SQLALCHEMY_DATABASE_URL, pool_pre_ping=True)
+engine = create_engine(settings.SQLALCHEMY_DATABASE_URL, pool_pre_ping=True, hide_parameters=True)
 
 SessionLocal = sessionmaker(
     bind=engine,

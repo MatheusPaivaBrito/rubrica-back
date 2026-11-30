@@ -10,17 +10,19 @@ fi
 backup_dir="$(cd "${backup_dir}" && pwd)"
 (
   cd "${backup_dir}"
-  sha256sum --check SHA256SUMS
+  if [[ ! -f documents.tar.gz && ! -f databases.tar.gz ]]; then
+    echo "[error] Backup has no document or database archive" >&2
+    exit 1
+  fi
+  for file in manifest.txt documents.tar.gz databases.tar.gz; do
+    [[ -f "${file}" ]] || continue
+    if ! awk -v file="${file}" 'substr($0, 67) == file { matches++ } END { exit matches != 1 }' SHA256SUMS; then
+      echo "[error] Expected one checksum for ${file}" >&2
+      exit 1
+    fi
+  done
+  sha256sum --check --strict SHA256SUMS
 )
-
-work="$(mktemp -d)"
-container="rubrica-backup-verify-$(date +%s)-$$"
-password="temporary-restore-password-$$"
-cleanup() {
-  docker rm -f "${container}" >/dev/null 2>&1 || true
-  rm -rf -- "${work}"
-}
-trap cleanup EXIT
 
 if [[ -f "${backup_dir}/documents.tar.gz" ]]; then
   tar -tzf "${backup_dir}/documents.tar.gz" >/dev/null
@@ -30,6 +32,15 @@ if [[ ! -f "${backup_dir}/databases.tar.gz" ]]; then
   echo "[ok] Checksums valid; document archive readable"
   exit 0
 fi
+
+work="$(mktemp -d)"
+container="rubrica-backup-verify-$(date +%s)-$$"
+password="temporary-restore-password-$$"
+cleanup() {
+  docker rm -f "${container}" >/dev/null 2>&1 || true
+  rm -rf -- "${work}"
+}
+trap cleanup EXIT
 
 tar -C "${work}" -xzf "${backup_dir}/databases.tar.gz"
 

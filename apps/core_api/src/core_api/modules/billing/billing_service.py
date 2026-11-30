@@ -6,7 +6,8 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from core_api.infrastructure.database.connection import SessionLocal
 from core_api.infrastructure.settings import settings
@@ -338,20 +339,9 @@ class BillingService:
         )
 
     def consume_signature(self, database, tenant_id: UUID) -> None:
-        account = database.scalar(
-            select(BillingAccountEntity)
-            .where(BillingAccountEntity.tenant_id == tenant_id)
-            .with_for_update()
+        account = self._account_entity(
+            database, tenant_id, lock=True, allow_closed=False,
         )
-        closed_at = database.scalar(select(TenantEntity.workspace_closed_at).where(TenantEntity.id == tenant_id))
-        if closed_at is not None:
-            raise WorkflowError("Workspace is closed", 410)
-        if account is None:
-            account = BillingAccountEntity(tenant_id=tenant_id, status="not_configured")
-            database.add(account)
-            database.flush()
-        elif account.deleted_at is not None:
-            account.deleted_at = None
         if self._has_unlimited_signatures(account) or self._paid_access_enabled(account):
             return
         if account.signatures_used >= account.free_signatures_limit:
@@ -362,20 +352,9 @@ class BillingService:
         account.signatures_used += 1
 
     def consume_document(self, database, tenant_id: UUID) -> None:
-        account = database.scalar(
-            select(BillingAccountEntity)
-            .where(BillingAccountEntity.tenant_id == tenant_id)
-            .with_for_update()
+        account = self._account_entity(
+            database, tenant_id, lock=True, allow_closed=False,
         )
-        closed_at = database.scalar(select(TenantEntity.workspace_closed_at).where(TenantEntity.id == tenant_id))
-        if closed_at is not None:
-            raise WorkflowError("Workspace is closed", 410)
-        if account is None:
-            account = BillingAccountEntity(tenant_id=tenant_id, status="not_configured")
-            database.add(account)
-            database.flush()
-        elif account.deleted_at is not None:
-            account.deleted_at = None
         if getattr(account, "complimentary_lifetime", False):
             return
         limit = self._active_plan_file_limit(account)
@@ -543,6 +522,17 @@ class BillingService:
         except BillingProviderError as exc:
             raise WorkflowError(str(exc), 503) from exc
 
+        data = event.get("data") if isinstance(event, Mapping) else None
+        if (
+            not isinstance(data, Mapping)
+            or not isinstance(data.get("object"), Mapping)
+            or not isinstance(event.get("id"), str)
+            or not event["id"]
+            or not isinstance(event.get("type"), str)
+            or not event["type"]
+        ):
+            raise WorkflowError("Invalid Stripe webhook event", 400)
+
         try:
             return self._process_webhook(provider, event, payload)
         except Exception:
@@ -671,26 +661,6 @@ class BillingService:
                     event_id,
                     business_identity,
                 )
-                if applied:
-                    try:
-                        self._notify_billing_event(
-                            database,
-                            event_id,
-                            event_type,
-                            tenant_id,
-                            resource,
-                            previous_status,
-                            previous_product,
-                        )
-                    except BillingEmailDeliveryError:
-                        # Stripe is the source of truth for access and quotas.
-                        # A temporary notification outage must not roll back an
-                        # already paid subscription or make Stripe retry it as
-                        # an unprocessed billing event.
-                        logger.exception(
-                            "Billing webhook was applied, but its notification could not be delivered",
-                            extra={"tenant_id": str(tenant_id), "event_id": event_id},
-                        )
                 billing_event.status = "processed" if applied else "ignored_stale"
                 billing_event.processed_at = DateTimeService.utc_now()
                 billing_event.error_code = None
@@ -705,6 +675,19 @@ class BillingService:
                     failed_event.status = "failed"
                     failed_event.error_code = type(exc).__name__[:120]
             raise
+        if applied:
+            try:
+                with SessionLocal() as database:
+                    self._notify_billing_event(
+                        database, event_id, event_type, tenant_id, resource,
+                        previous_status, previous_product,
+                    )
+            except (BillingEmailDeliveryError, SQLAlchemyError) as exc:
+                logger.warning(
+                    "Billing webhook notification could not be delivered",
+                    extra={"tenant_id": str(tenant_id), "event_id": event_id,
+                           "error_type": type(exc).__name__},
+                )
         return BillingWebhookRead()
 
     @staticmethod
@@ -738,6 +721,7 @@ class BillingService:
             select(TenantMemberEntity.auth_user_id).where(
                 TenantMemberEntity.tenant_id == tenant_id,
                 TenantMemberEntity.role == "admin",
+                TenantMemberEntity.status == "active",
                 TenantMemberEntity.deleted_at.is_(None),
             )
         ).all()
@@ -1080,13 +1064,21 @@ class BillingService:
             "paid" if event_type == "invoice.payment_succeeded" else "failed"
         )
         payment.currency = str(resource.get("currency", "USD")).upper()
-        payment.amount_due_minor = int(resource.get("amount_due") or 0)
-        payment.amount_paid_minor = int(resource.get("amount_paid") or 0)
+        payment.amount_due_minor = BillingService._invoice_minor_units(resource.get("amount_due"))
+        payment.amount_paid_minor = BillingService._invoice_minor_units(resource.get("amount_paid"))
         period_start, period_end = BillingService._invoice_service_period(resource)
         payment.period_starts_at = period_start
         payment.period_ends_at = period_end
         payment.paid_at = BillingService._timestamp(status_transitions.get("paid_at"))
         return True
+
+    @staticmethod
+    def _invoice_minor_units(value) -> int:
+        if value is None:
+            return 0
+        if type(value) is not int:
+            raise WorkflowError("Invalid Stripe invoice amount", 422)
+        return value
 
     @staticmethod
     def _invoice_subscription_id(resource) -> str | None:
@@ -1461,6 +1453,7 @@ class BillingService:
         tenant_id: UUID,
         *,
         lock: bool = False,
+        allow_closed: bool = True,
     ) -> BillingAccountEntity:
         statement = select(BillingAccountEntity).where(
             BillingAccountEntity.tenant_id == tenant_id
@@ -1469,10 +1462,19 @@ class BillingService:
             statement = statement.with_for_update()
         account = database.scalar(statement)
         if account is None:
-            account = BillingAccountEntity(tenant_id=tenant_id, status="not_configured")
-            database.add(account)
-            database.flush()
-        elif account.deleted_at is not None:
+            database.execute(
+                insert(BillingAccountEntity)
+                .values(tenant_id=tenant_id, status="not_configured")
+                .on_conflict_do_nothing(index_elements=[BillingAccountEntity.tenant_id])
+            )
+            account = database.scalars(statement).one()
+        if not allow_closed:
+            closed_at = database.scalar(
+                select(TenantEntity.workspace_closed_at).where(TenantEntity.id == tenant_id)
+            )
+            if closed_at is not None:
+                raise WorkflowError("Workspace is closed", 410)
+        if account.deleted_at is not None:
             account.deleted_at = None
         return account
 

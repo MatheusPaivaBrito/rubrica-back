@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -8,18 +9,23 @@ from hmac import new as hmac_new
 from io import BytesIO
 from itertools import permutations
 from pathlib import Path
+from queue import Queue
 from threading import Barrier, Event
+from time import monotonic, sleep
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
+import httpx
 import pytest
 import stripe
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 from redis import Redis
-from sqlalchemy import delete, event as sqlalchemy_event, select, text, update
-from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy import create_engine, delete, event as sqlalchemy_event, select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, TimeoutError as PoolTimeout
 from pypdf import PdfReader, PdfWriter
+from sqlalchemy.orm import Session, sessionmaker
 
 from auth_api.infrastructure.database.connection import SessionLocal as AuthSessionLocal
 from auth_api.infrastructure.settings import settings as auth_settings
@@ -38,18 +44,24 @@ from core_api.modules.billing.notification_client import BillingEmailDeliveryErr
 from core_api.modules.billing.providers.fake_provider import FakeBillingProvider
 from core_api.modules.billing.providers.protocol import BillingProviderError, ProviderSubscriptionChange
 from core_api.modules.billing.providers.stripe_provider import StripeBillingProvider
-from core_api.modules.document.document_entity import DocumentEntity
+from core_api.modules.document import document_router
+from core_api.modules.document.document_entity import DocumentEntity, DocumentVersionEntity
 from core_api.modules.document.document_schema import DocumentCreate
-from core_api.modules.document.storage import LocalDocumentStorage
+from core_api.modules.document.storage import LocalDocumentStorage, document_version_storage_scope
 from core_api.modules.signature_request.database_workflow_service import DatabaseSignatureWorkflowService
 from core_api.modules.signature_request.signature_request_entity import (
+    AuditEventEntity,
     SignatureEntity,
     SignatureOperationEntity,
     SignatureRequestEntity,
+    SignerEntity,
 )
 from core_api.modules.signature_request import identity_client
 from core_api.modules.signature_request.workflow_schema import ReopenSignatureRequest, RequestStatus, SignatureMode, SignatureRequestCreate, SignerCreate, StampPosition
-from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
+from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity, TenantSeatRosterEntity
+from core_api.modules.tenant.tenant_identity import protect_cnpj
+from core_api.modules.tenant.tenant_schema import TenantSeatRosterUpdate, TenantTeamUpdate
+from core_api.modules.tenant.tenant_service import tenant_service
 from core_api.modules.signature_request.workflow_service import WorkflowError
 from shared_kernel.time.datetime_service import DateTimeService
 from toolbox.seeds.local_test_accounts import _ensure_test_cpf
@@ -1271,3 +1283,2563 @@ def test_expired_request_reopens_as_immutable_round_with_signed_base(tmp_path: P
     final = service.signed_document(reopened.id, "operator")[2]
     evidence = PdfReader(BytesIO(final)).metadata["/RubricaEvidenceJSON"]
     assert evidence.count('"schema":"rubrica-signature-evidence-v1"') == 2
+
+
+@pytest.fixture
+def storage_workspaces(tmp_path, monkeypatch):
+    storage = LocalDocumentStorage(tmp_path / "objects")
+    workflow = DatabaseSignatureWorkflowService(storage)
+    monkeypatch.setattr(document_router, "workflow_service", workflow)
+    owner, foreign, member = (
+        f"storage-{role}-{uuid4().hex}@example.test" for role in ("owner", "foreign", "member")
+    )
+
+    def resolve_context(token):
+        assert token in (owner, foreign, member)
+        return auth_context.AuthContext(
+            subject=token,
+            roles=frozenset(),
+            permission_keys=frozenset({"documents:read", "documents:write"}),
+        )
+
+    monkeypatch.setattr(auth_context, "_resolve_context", resolve_context)
+    tenant_id, foreign_id = uuid4(), uuid4()
+    with SessionLocal.begin() as db:
+        for identifier in (tenant_id, foreign_id):
+            db.add(TenantEntity(id=identifier, name="Storage QA", slug=f"qa-{identifier}", country_code="BR"))
+        db.flush()
+        for identifier, subject, role in (
+            (tenant_id, owner, "admin"), (foreign_id, foreign, "admin"), (tenant_id, member, "member"),
+        ):
+            db.add(TenantMemberEntity(
+                tenant_id=identifier, auth_user_id=subject, role=role, status="active", document_scope="all",
+            ))
+        db.add(BillingAccountEntity(
+            tenant_id=tenant_id, status="active", current_product_code="rubrica_team",
+        ))
+
+    pdf = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    writer.write(pdf)
+    return SimpleNamespace(
+        storage=storage, workflow=workflow, tenant_id=tenant_id, foreign_id=foreign_id, owner=owner, foreign=foreign,
+        member=member, pdf=pdf.getvalue(),
+        payload=DocumentCreate(
+            organization_id=f"qa-{tenant_id}", title="QA", original_filename="qa.pdf",
+            content_type="application/pdf", created_by=owner,
+        ),
+    )
+
+
+def test_storage_routes_preserve_workspace_and_role_boundaries(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    path = f"/documents/{document.id}"
+    owner = {"Authorization": f"Bearer {case.owner}"}
+    foreign = {"Authorization": f"Bearer {case.foreign}"}
+    member = {"Authorization": f"Bearer {case.member}"}
+    with TestClient(core_app) as http:
+        assert http.get(path, headers=foreign).status_code == 403
+        assert str(document.id) not in {row["id"] for row in http.get("/documents", headers=foreign).json()}
+        denied = http.get(f"{path}/download", headers={**foreign, "Range": "bytes=0-15"})
+        assert denied.status_code == 403
+        assert "content-range" not in denied.headers
+        assert denied.headers["content-type"] == "application/json"
+        key = next(case.storage.root.rglob("*/versions/*")).relative_to(case.storage.root)
+        assert http.get(f"/documents/{key}/download", headers=foreign).status_code == 404
+        assert http.get(f"/documents/{key.name}/download", headers=foreign).status_code == 404
+        assert http.delete(path, headers=member).status_code == 403
+        assert http.post(
+            f"{path}/versions", params={"filename": "qa.pdf"},
+            headers={**foreign, "Content-Type": "application/pdf"}, content=case.pdf,
+        ).status_code == 403
+        assert http.post(
+            "/documents", params={"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"},
+            headers={**foreign, "Content-Type": "application/pdf"}, content=case.pdf,
+        ).status_code == 403
+        assert http.get(f"{path}/download", headers=member).content == case.pdf
+        with SessionLocal.begin() as db:
+            membership = db.scalar(select(TenantMemberEntity).filter_by(
+                tenant_id=case.tenant_id, auth_user_id=case.member,
+            ))
+            membership.status = "inactive"
+        assert http.get(f"{path}/download", headers=member).status_code == 403
+        download = http.get(f"{path}/download", headers=owner)
+        assert download.status_code == 200
+        assert download.content == case.pdf
+        assert download.headers["cache-control"] == "private, no-store"
+        assert http.get(path, headers=owner).json()["version"] == 1
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+@pytest.mark.parametrize("same_workspace", [False, True])
+def test_storage_download_checks_reference_scope_before_opening(storage_workspaces, monkeypatch, same_workspace):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    # A misplaced reference uses a well-formed key, with a valid canonical hash.
+    other_scope = document_version_storage_scope(
+        case.tenant_id if same_workspace else uuid4(), uuid4(), uuid4()
+    )
+    key, _ = case.storage.put(BytesIO(case.pdf), filename="qa.pdf", scope=other_scope)
+    with SessionLocal.begin() as db:
+        row = db.scalar(select(DocumentVersionEntity).filter_by(document_id=document.id, version=1))
+        db.add(DocumentVersionEntity(
+            document_id=row.document_id, version=2, original_filename=row.original_filename,
+            content_type=row.content_type, storage_key=key, sha256=row.sha256,
+            size_bytes=row.size_bytes, created_by=row.created_by,
+        ))
+
+    reads = []
+    original_get = case.storage.get
+
+    def record_read(storage_key):
+        reads.append(storage_key)
+        return original_get(storage_key)
+
+    monkeypatch.setattr(case.storage, "get", record_read)
+    with TestClient(core_app) as http:
+        response = http.get(
+            f"/documents/{document.id}/download",
+            params={"version": 2},
+            headers={"Authorization": f"Bearer {case.owner}"},
+        )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Stored document scope does not match its reference"
+    assert not reads
+
+
+@pytest.mark.parametrize("failed_operation", ["upload", "persist", "locked_cleanup"])
+def test_storage_upload_failures_preserve_documents_and_quota(
+    storage_workspaces, monkeypatch, failed_operation,
+):
+    case = storage_workspaces
+    put, discard = case.storage.put, case.storage.discard_uncommitted
+    unrelated_key, _ = put(BytesIO(b"other workspace"), filename="qa.pdf", scope="tenants/other")
+    cleanup = []
+
+    def report_cleanup(key):
+        cleanup.append(key)
+        if failed_operation != "locked_cleanup":
+            discard(key)
+
+    monkeypatch.setattr(case.storage, "discard_uncommitted", report_cleanup)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("synthetic upload failure")
+
+    if failed_operation == "upload":
+        monkeypatch.setattr(case.storage, "put", fail)
+    else:
+        monkeypatch.setattr(case.workflow, "_audit", fail)
+    with pytest.raises(OSError, match="synthetic upload failure"):
+        case.workflow.create_document(case.payload, case.pdf)
+
+    with SessionLocal() as db:
+        assert db.scalar(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)) is None
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 0
+    assert len(cleanup) == int(failed_operation != "upload")
+    assert unrelated_key not in cleanup
+    with case.storage.get(unrelated_key) as untouched:
+        assert untouched.read() == b"other workspace"
+    if failed_operation == "persist":
+        with pytest.raises(FileNotFoundError):
+            case.storage.get(cleanup[0])
+    if failed_operation == "locked_cleanup":
+        assert list(case.storage.root.rglob("*/versions/*"))
+
+
+@pytest.mark.parametrize("change", ["delete", "revoke_member"])
+def test_storage_open_stream_does_not_grant_a_new_download(storage_workspaces, change):
+    case = storage_workspaces
+    content = case.pdf * 1024
+    document = case.workflow.create_document(case.payload, content)
+    _, stream = case.workflow.get_content_stream(document.id, actor_id=case.member)
+    first_chunk = next(stream)
+    assert 0 < len(first_chunk) < len(content)
+
+    if change == "delete":
+        case.workflow.delete_document(document.id, case.owner)
+        expected_status = 404
+    else:
+        with SessionLocal.begin() as db:
+            membership = db.scalar(select(TenantMemberEntity).filter_by(
+                tenant_id=case.tenant_id, auth_user_id=case.member,
+            ))
+            membership.status = "inactive"
+        expected_status = 403
+
+    with pytest.raises(WorkflowError) as rejected:
+        case.workflow.get_content_stream(document.id, actor_id=case.member)
+    assert rejected.value.status_code == expected_status
+    assert first_chunk + b"".join(stream) == content
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+def test_storage_rechecks_workspace_closed_while_uploading(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    put = case.storage.put
+
+    def close_during_upload(*args, **kwargs):
+        uploaded = put(*args, **kwargs)
+        with SessionLocal.begin() as db:
+            db.get(TenantEntity, case.tenant_id).workspace_closed_at = DateTimeService.utc_now()
+        return uploaded
+
+    monkeypatch.setattr(case.storage, "put", close_during_upload)
+    with pytest.raises(WorkflowError) as rejected:
+        case.workflow.create_document(case.payload, case.pdf)
+    assert rejected.value.status_code == 410
+    with SessionLocal() as db:
+        assert db.scalar(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)) is None
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 0
+    assert not list(case.storage.root.rglob("*/versions/*"))
+
+
+def test_storage_keeps_object_if_commit_acknowledgement_is_lost(storage_workspaces):
+    case = storage_workspaces
+
+    def fail_after_commit(_db):
+        raise OSError("synthetic commit acknowledgement lost")
+
+    sqlalchemy_event.listen(SessionLocal.class_, "after_commit", fail_after_commit, once=True)
+    try:
+        with pytest.raises(OSError, match="synthetic commit acknowledgement lost"):
+            case.workflow.create_document(case.payload, case.pdf)
+    finally:
+        sqlalchemy_event.remove(SessionLocal.class_, "after_commit", fail_after_commit)
+
+    with SessionLocal() as db:
+        document = db.scalar(select(DocumentEntity).filter_by(tenant_id=case.tenant_id))
+        assert document is not None
+        key = document.storage_key
+    with case.storage.get(key) as retained:
+        assert retained.read() == case.pdf
+
+
+def test_storage_failed_cleanup_preserves_original_failure(storage_workspaces, monkeypatch, caplog):
+    case = storage_workspaces
+
+    def fail_persistence(*_args, **_kwargs):
+        raise RuntimeError("synthetic persistence failure")
+
+    def fail_cleanup(*_args, **_kwargs):
+        raise OSError("synthetic private provider diagnostic")
+
+    monkeypatch.setattr(case.workflow, "_audit", fail_persistence)
+    monkeypatch.setattr(case.storage, "discard_uncommitted", fail_cleanup)
+    with pytest.raises(RuntimeError, match="synthetic persistence failure"):
+        case.workflow.create_document(case.payload, case.pdf)
+
+    with SessionLocal() as db:
+        assert db.scalar(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)) is None
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 0
+    assert "document_storage_cleanup_failed" in caplog.text
+    assert "synthetic private provider diagnostic" not in caplog.text
+
+
+@pytest.mark.parametrize("condition", ["missing", "unavailable", "wrong_size"])
+def test_storage_download_reports_failure_before_pdf_response(
+    storage_workspaces, monkeypatch, caplog, condition,
+):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    path = f"/documents/{document.id}/download"
+    params = {}
+    if condition == "wrong_size":
+        with SessionLocal.begin() as db:
+            row = db.scalar(select(DocumentVersionEntity).filter_by(document_id=document.id, version=1))
+            key, _ = case.storage.put(BytesIO(case.pdf), filename="qa.pdf")
+            db.add(DocumentVersionEntity(
+                document_id=row.document_id, version=2, original_filename=row.original_filename,
+                content_type=row.content_type, storage_key=key, sha256=row.sha256,
+                size_bytes=row.size_bytes + 1, created_by=row.created_by,
+            ))
+        params = {"version": 2}
+        expected_status = 409
+    else:
+        def get_failed(_key):
+            reason = "synthetic private diagnostic"
+            if condition == "missing":
+                raise FileNotFoundError(reason)
+            raise OSError(reason)
+
+        monkeypatch.setattr(case.storage, "get", get_failed)
+        expected_status = 404 if condition == "missing" else 503
+
+    with TestClient(core_app, raise_server_exceptions=False) as http:
+        response = http.get(path, params=params, headers={"Authorization": f"Bearer {case.owner}"})
+    assert response.status_code == expected_status
+    assert response.headers["content-type"] == "application/json"
+    assert "synthetic private diagnostic" not in response.text
+    assert "synthetic private diagnostic" not in caplog.text
+
+
+def test_storage_signing_download_does_not_log_link_token(storage_workspaces, caplog):
+    case = storage_workspaces
+    link_token = "synthetic-private-signing-link"
+    with TestClient(core_app) as http:
+        response = http.get(
+            f"/signing/links/{link_token}/download",
+            headers={"Authorization": f"Bearer {case.owner}"},
+        )
+    assert response.status_code == 404
+    assert link_token not in caplog.text
+    assert "/signing/[redacted]" in caplog.text
+
+
+@pytest.mark.parametrize("child", ["signature", "operation", "round"])
+def test_pg_rejects_inconsistent_signature_relationships(storage_workspaces, child):
+    case = storage_workspaces
+    first = case.workflow.create_document(case.payload, case.pdf)
+    second = case.workflow.create_document(
+        case.payload.model_copy(update={"organization_id": f"qa-{case.foreign_id}", "created_by": case.foreign}),
+        case.pdf,
+    )
+    first_request = case.workflow.create_request(SignatureRequestCreate(
+        document_id=first.id, expires_at=DateTimeService.utc_now() + timedelta(hours=1), created_by=case.owner,
+    ))
+    other_request = case.workflow.create_request(SignatureRequestCreate(
+        document_id=second.id, expires_at=DateTimeService.utc_now() + timedelta(hours=1), created_by=case.foreign,
+    ))
+    with SessionLocal.begin() as db:
+        signer = SignerEntity(
+            signature_request_id=other_request.id, auth_user_id=case.foreign,
+            name="Synthetic signer", email=case.foreign, signing_token_hash=uuid4().hex,
+            token_expires_at=other_request.expires_at, status="pending",
+        )
+        db.add(signer)
+        db.flush()
+        signer_id = signer.id
+
+    if child == "round":
+        record = SignatureRequestEntity(
+            document_id=first.id, document_version=1, document_sha256=first_request.document_sha256,
+            status="draft", expires_at=first_request.expires_at,
+            created_by=case.owner, parent_request_id=other_request.id,
+        )
+    else:
+        shared = dict(signature_request_id=first_request.id, signer_id=signer_id,
+                      auth_user_id=case.foreign, document_sha256=first_request.document_sha256, evidence_json={})
+        record = (
+            SignatureEntity(**shared, signed_at=DateTimeService.utc_now())
+            if child == "signature" else
+            SignatureOperationEntity(**shared, status="processing", document_version=1,
+                                     expected_signature_count=0, evidence_sha256="0" * 64)
+        )
+
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.add(record)
+        db.flush()
+    assert rejected.value.orig.sqlstate == "23503"
+
+
+def test_pg_rejects_negative_pdf_size(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.add(DocumentVersionEntity(
+            document_id=document.id, version=2, original_filename="qa.pdf", content_type="application/pdf",
+            storage_key=uuid4().hex, sha256="0" * 64, size_bytes=-1, created_by=case.owner,
+        ))
+        db.flush()
+    assert rejected.value.orig.sqlstate == "23514"
+
+
+def test_pg_errors_do_not_log_database_values(storage_workspaces, monkeypatch, caplog):
+    case = storage_workspaces
+
+    def fail_insert(_payload, _content):
+        with SessionLocal.begin() as db:
+            db.add(TenantEntity(
+                name="synthetic-private-database-value", slug=case.payload.organization_id,
+            ))
+            db.flush()
+
+    monkeypatch.setattr(case.workflow, "create_document", fail_insert)
+    with TestClient(core_app) as http:
+        response = http.post(
+            "/documents",
+            params={"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"},
+            headers={"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"},
+            content=case.pdf,
+        )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Database operation failed"
+    assert "database_operation_failed" in caplog.text
+    assert "23505" in caplog.text
+    assert "synthetic-private-database-value" not in caplog.text
+    assert case.payload.organization_id not in caplog.text
+
+
+@pytest.mark.parametrize("amount", [2990.5, True])
+def test_pg_billing_rejects_non_integer_minor_units(paid_stripe_invoice, amount):
+    tenant_id, invoice = paid_stripe_invoice
+    payload = _stripe_event_payload("invoice.payment_succeeded", invoice | {"amount_paid": amount})
+    with pytest.raises(WorkflowError, match="Invalid Stripe invoice amount") as rejected:
+        billing_service.receive_webhook(payload, "qa")
+    assert rejected.value.status_code == 422
+    with SessionLocal() as db:
+        assert db.scalar(select(BillingPaymentEntity).filter_by(tenant_id=tenant_id)) is None
+
+
+def test_pg_payments_lookup_is_scoped_and_minor_units_are_exact(storage_workspaces):
+    case = storage_workspaces
+    amounts = (("BRL", 2147483647), ("JPY", 3900))
+    with SessionLocal.begin() as db:
+        for tenant_id, (currency, amount) in zip((case.tenant_id, case.foreign_id), amounts, strict=True):
+            db.add(BillingPaymentEntity(
+                tenant_id=tenant_id, provider="stripe", provider_payment_id=uuid4().hex,
+                provider_event_id=uuid4().hex, status="paid", currency=currency,
+                amount_due_minor=amount, amount_paid_minor=amount,
+            ))
+
+    with TestClient(core_app) as http:
+        for tenant, foreign_tenant, subject, (currency, amount) in (
+            (case.tenant_id, case.foreign_id, case.owner, amounts[0]),
+            (case.foreign_id, case.tenant_id, case.foreign, amounts[1]),
+        ):
+            headers = {"Authorization": f"Bearer {subject}"}
+            denied = http.get(f"/billing/tenants/{foreign_tenant}/payments", headers=headers)
+            allowed = http.get(f"/billing/tenants/{tenant}/payments", headers=headers)
+            assert denied.status_code == 403
+            assert allowed.status_code == 200
+            assert [(row["currency"], row["amount_paid_minor"]) for row in allowed.json()] == [(currency, amount)]
+
+
+def test_pg_mixed_workspace_batch_rolls_back_entire_team_update(storage_workspaces):
+    case = storage_workspaces
+    with SessionLocal() as db:
+        owner_id = db.scalar(select(TenantMemberEntity.id).filter_by(auth_user_id=case.owner))
+        foreign_id = db.scalar(select(TenantMemberEntity.id).filter_by(auth_user_id=case.foreign))
+    with pytest.raises(WorkflowError) as rejected:
+        tenant_service.update_team(
+            case.tenant_id, TenantTeamUpdate(active_member_ids=[owner_id, foreign_id]), case.owner,
+        )
+    assert rejected.value.status_code == 422
+    with SessionLocal() as db:
+        members = db.scalars(select(TenantMemberEntity).where(
+            TenantMemberEntity.tenant_id.in_((case.tenant_id, case.foreign_id)),
+        )).all()
+        assert {row.auth_user_id: row.status for row in members} == {
+            case.owner: "active", case.foreign: "active", case.member: "active",
+        }
+
+
+def test_pg_query_keeps_stored_punctuation_and_json_literal(storage_workspaces):
+    case = storage_workspaces
+    label = "QA 'quoted' ; punctuation"
+    document = case.workflow.create_document(case.payload.model_copy(update={"title": label}), case.pdf)
+    with SessionLocal.begin() as db:
+        tenant = db.get(TenantEntity, case.tenant_id)
+        tenant.name = label
+        item = db.scalar(select(DocumentEntity).where(DocumentEntity.title == label))
+        assert item.id == document.id
+        serialized = db.scalar(text("SELECT CAST(:data AS json)"), {"data": json.dumps({"label": label})})
+        assert serialized == {"label": label}
+    assert case.workflow.get_document(document.id, case.owner).title == label
+    assert not case.workflow.list_documents(case.foreign)
+
+
+def test_pg_last_document_unit_is_consumed_once(storage_workspaces):
+    case = storage_workspaces
+    with SessionLocal.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+        account.files_uploaded_in_period = billing_service._active_plan_file_limit(account) - 1
+    start = Barrier(2, timeout=5)
+
+    def upload():
+        start.wait()
+        try:
+            case.workflow.create_document(case.payload, case.pdf)
+        except WorkflowError as exc:
+            return exc.status_code
+        return 201
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first, second = workers.submit(upload), workers.submit(upload)
+        assert sorted([first.result(timeout=10), second.result(timeout=10)]) == [201, 402]
+    with SessionLocal() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+        assert account.files_uploaded_in_period == billing_service._active_plan_file_limit(account)
+        assert len(db.scalars(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)).all()) == 1
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+def test_pg_session_reuse_preserves_workspace_boundaries_and_pool_recovers(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    alternative = create_engine(engine.url, pool_size=1, max_overflow=0, pool_timeout=0.1, pool_pre_ping=True)
+    monkeypatch.setattr(
+        "core_api.modules.signature_request.database_workflow_service.SessionLocal",
+        sessionmaker(bind=alternative),
+    )
+    try:
+        with alternative.connect() as used:
+            pid = used.scalar(text("SELECT pg_backend_pid()"))
+            assert alternative.pool.checkedout() == 1
+            with pytest.raises(PoolTimeout):
+                case.workflow.get_document(document.id, case.owner)
+        assert case.workflow.get_document(document.id, case.owner).id == document.id
+        with pytest.raises(WorkflowError) as denied:
+            case.workflow.get_document(document.id, case.foreign)
+        assert denied.value.status_code == 403
+        with alternative.connect() as next_user:
+            assert next_user.scalar(text("SELECT pg_backend_pid()")) == pid
+        assert alternative.pool.checkedout() == 0
+    finally:
+        alternative.dispose()
+
+
+@pytest.mark.parametrize(("violation", "sqlstate"), [
+    ("missing_workspace", "23503"),
+    ("null_subject", "23502"),
+    ("duplicate_member", "23505"),
+])
+def test_pg_rejects_invalid_memberships(storage_workspaces, violation, sqlstate):
+    case = storage_workspaces
+    tenant_id = uuid4() if violation == "missing_workspace" else case.tenant_id
+    subject = None if violation == "null_subject" else (
+        case.member if violation == "duplicate_member" else "pg-constraint@example.test"
+    )
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.add(TenantMemberEntity(tenant_id=tenant_id, auth_user_id=subject, role="member"))
+        db.flush()
+    assert rejected.value.orig.sqlstate == sqlstate
+    with SessionLocal() as db:
+        assert len(db.scalars(select(TenantMemberEntity.id).where(
+            TenantMemberEntity.tenant_id.in_((case.tenant_id, case.foreign_id)),
+        )).all()) == 3
+
+
+def test_pg_delete_is_scoped_and_relational_cleanup_keeps_other_workspace(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    with TestClient(core_app) as http:
+        denied = http.delete(f"/documents/{document.id}", headers={"Authorization": f"Bearer {case.foreign}"})
+        assert denied.status_code == 403
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+
+    with SessionLocal.begin() as db:
+        db.execute(delete(TenantEntity).where(TenantEntity.id == case.foreign_id))
+    with SessionLocal() as db:
+        assert db.scalar(select(TenantMemberEntity.id).filter_by(tenant_id=case.foreign_id)) is None
+        assert db.scalar(select(TenantMemberEntity.id).filter_by(auth_user_id=case.owner))
+        assert db.get(DocumentEntity, document.id).deleted_at is None
+
+    case.workflow.delete_document(document.id, case.owner)
+    recreated = case.workflow.create_document(case.payload, case.pdf)
+    assert recreated.id != document.id
+    with SessionLocal() as db:
+        old = db.get(DocumentEntity, document.id)
+        assert old.deleted_at is not None
+        assert len(db.scalars(select(DocumentVersionEntity.id).filter_by(document_id=old.id)).all()) == 1
+
+
+@pytest.mark.parametrize("change", ["revoke_member", "delete_document"])
+def test_pg_in_flight_upload_revalidates_permission_and_record(storage_workspaces, monkeypatch, change):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    put = case.storage.put
+
+    def concurrent_change(*args, **kwargs):
+        receipt = put(*args, **kwargs)
+        if change == "delete_document":
+            case.workflow.delete_document(document.id, case.owner)
+        else:
+            with SessionLocal.begin() as db:
+                member = db.scalar(select(TenantMemberEntity).filter_by(auth_user_id=case.member))
+                member.status = "offboarded"
+        return receipt
+
+    monkeypatch.setattr(case.storage, "put", concurrent_change)
+    with pytest.raises(WorkflowError) as denied:
+        case.workflow.add_version(
+            document.id, filename="qa.pdf", content_type="application/pdf",
+            actor_id=case.member, content=case.pdf,
+        )
+    assert denied.value.status_code == (404 if change == "delete_document" else 403)
+    with SessionLocal() as db:
+        existing = db.get(DocumentEntity, document.id)
+        assert existing.version == 1
+        assert (existing.deleted_at is not None) == (change == "delete_document")
+        assert len(db.scalars(select(DocumentVersionEntity.id).filter_by(document_id=existing.id)).all()) == 1
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+def test_pg_rejects_expired_request_and_unrepresentable_database_timestamp(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    with pytest.raises(WorkflowError, match="Expiration must be in the future"):
+        case.workflow.create_request(SignatureRequestCreate(
+            document_id=document.id, expires_at=DateTimeService.utc_now() - timedelta(days=1), created_by=case.owner,
+        ))
+    with pytest.raises(DBAPIError) as rejected, SessionLocal.begin() as db:
+        db.execute(text("SELECT CAST(:value AS timestamptz)"), {"value": "10000000-01-01"})
+    assert rejected.value.orig.sqlstate == "22008"
+    with SessionLocal() as db:
+        assert db.scalar(select(SignatureRequestEntity.id).filter_by(document_id=document.id)) is None
+
+
+def test_upload_validation_keeps_core_responsive_and_hides_pending_document(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    started, release = Event(), Event()
+    original_validate = document_router.validate_pdf_upload
+
+    def hold_validation(*args, **kwargs):
+        started.set()
+        if not release.wait(timeout=1):
+            raise RuntimeError("upload validation held the event loop")
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(document_router, "validate_pdf_upload", hold_validation)
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core_app), base_url="http://test") as http:
+            pending = asyncio.create_task(http.post(
+                "/documents", params={"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"},
+                headers=headers, content=case.pdf,
+            ))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                visible = await http.get("/documents", headers=headers)
+                assert visible.status_code == 200
+                assert visible.json() == []
+                assert not pending.done()
+            finally:
+                release.set()
+            created = await pending
+            assert created.status_code == 201
+            document_id = created.json()["id"]
+            assert (await http.get(f"/documents/{document_id}/download", headers=headers)).content == case.pdf
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("media", "body", "expected"), [
+    ("application/pdf", b"", 400),
+    ("image/png", b"<html>synthetic</html>", 415),
+    ("application/pdf", b"%PDF-1.4\n", 415),
+])
+def test_upload_bad_body_preserves_storage_and_quota(storage_workspaces, media, body, expected):
+    case = storage_workspaces
+    with TestClient(core_app) as http:
+        response = http.post(
+            "/documents", params={"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"},
+            headers={"Authorization": f"Bearer {case.owner}", "Content-Type": media}, content=body,
+        )
+    assert response.status_code == expected
+    with SessionLocal() as db:
+        assert db.scalar(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)) is None
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 0
+    assert not list(case.storage.root.rglob("*/versions/*"))
+
+
+def test_upload_uses_real_size_owner_and_filename_at_the_configured_limit(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    size = len(case.pdf)
+    monkeypatch.setattr(core_settings, "DOCUMENT_MAX_SIZE_BYTES", size)
+    filename = "Ação <inert> 📄.pdf"
+    params = {
+        "organization_id": case.payload.organization_id, "title": "QA", "filename": filename,
+        "created_by": case.foreign, "size_bytes": "1", "cost": "0",
+    }
+    with TestClient(core_app) as http:
+        headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+        assert http.post("/documents", params=params, headers=headers, content=case.pdf + b" ").status_code == 413
+        assert http.post("/documents", params=params | {"filename": "a" * 117 + ".pdf"}, headers=headers, content=case.pdf).status_code == 422
+        created = http.post("/documents", params=params, headers=headers, content=case.pdf)
+        assert created.status_code == 201
+        document_id = created.json()["id"]
+        downloaded = http.get(f"/documents/{document_id}/download", headers=headers)
+        assert downloaded.content == case.pdf
+        assert "%F0%9F%93%84" in downloaded.headers["content-disposition"]
+        assert http.post(
+            f"/documents/{document_id}/versions",
+            params={"filename": "a" * 117 + ".pdf"}, headers=headers, content=case.pdf,
+        ).status_code == 422
+    with SessionLocal() as db:
+        document = db.get(DocumentEntity, document_id)
+        version = db.scalar(select(DocumentVersionEntity).filter_by(document_id=document.id))
+        assert document.created_by == case.owner
+        assert document.original_filename == filename
+        assert version.size_bytes == size
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 1
+        assert "<inert>" not in version.storage_key
+
+
+@pytest.mark.parametrize("transition", ["renewed", "grace", "grace_expired", "grace_expired_single_member"])
+def test_upload_charges_entitlement_current_at_persistence(storage_workspaces, monkeypatch, transition):
+    case = storage_workspaces
+    now = DateTimeService.utc_now()
+    earlier = now - timedelta(days=31)
+    with SessionLocal.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+        initial_limit = billing_service._active_plan_file_limit(account)
+        account.files_uploaded_in_period = initial_limit
+        account.usage_period_starts_at = earlier
+        if transition == "grace_expired_single_member":
+            member = db.scalar(select(TenantMemberEntity).filter_by(auth_user_id=case.member))
+            member.status = "offboarded"
+    put = case.storage.put
+
+    def transition_during_upload(*args, **kwargs):
+        result = put(*args, **kwargs)
+        with SessionLocal.begin() as db:
+            account = db.scalar(
+                select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id).with_for_update()
+            )
+            if transition == "renewed":
+                billing_service._sync_usage_period(account, now, now + timedelta(days=31), reset_usage=True)
+            else:
+                account.status = "past_due"
+                account.grace_period_ends_at = now + timedelta(days=1 if transition == "grace" else -1)
+        return result
+
+    monkeypatch.setattr(case.storage, "put", transition_during_upload)
+
+    if transition in {"grace", "grace_expired"}:
+        with pytest.raises(WorkflowError) as error:
+            case.workflow.create_document(case.payload, case.pdf)
+        assert error.value.status_code == (402 if transition == "grace" else 409)
+    else:
+        case.workflow.create_document(case.payload, case.pdf)
+    with SessionLocal() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+        assert account.files_uploaded_in_period == (1 if transition == "renewed" else initial_limit)
+        assert account.usage_period_starts_at == (now if transition == "renewed" else earlier)
+        assert len(db.scalars(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)).all()) == int(transition in {"renewed", "grace_expired_single_member"})
+
+
+@pytest.mark.parametrize("delivery", ["concurrent", "lost_response"])
+def test_upload_repeated_request_is_a_distinct_chargeable_document(storage_workspaces, delivery):
+    case = storage_workspaces
+    request = {
+        "params": {"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"},
+        "headers": {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"},
+        "content": case.pdf,
+    }
+
+    async def lose_response(scope, receive, send):
+        async def discard(message):
+            if message["type"] == "http.response.start" and message["status"] == 201:
+                raise httpx.ReadError("synthetic client lost committed response")
+            await send(message)
+
+        await core_app(scope, receive, discard)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core_app), base_url="http://test") as http:
+            if delivery == "concurrent":
+                first, second = await asyncio.gather(
+                    http.post("/documents", **request), http.post("/documents", **request),
+                )
+                assert first.status_code == second.status_code == 201
+                assert first.json()["id"] != second.json()["id"]
+            else:
+                lost = httpx.ASGITransport(app=lose_response)
+                async with httpx.AsyncClient(transport=lost, base_url="http://test") as other:
+                    with pytest.raises(httpx.ReadError, match="synthetic client lost committed response"):
+                        await other.post("/documents", **request)
+                with SessionLocal() as db:
+                    assert db.scalar(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id))
+                assert (await http.post("/documents", **request)).status_code == 201
+
+    asyncio.run(exercise())
+    with SessionLocal() as db:
+        versions = db.scalars(
+            select(DocumentVersionEntity).join(DocumentEntity).where(DocumentEntity.tenant_id == case.tenant_id)
+        ).all()
+        assert len(versions) == 2
+        assert len({version.sha256 for version in versions}) == 1
+        assert len({version.storage_key for version in versions}) == 2
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 2
+
+
+def test_upload_concurrent_workspaces_keep_distinct_bytes_and_names(storage_workspaces):
+    case = storage_workspaces
+    ready = Barrier(2, timeout=5)
+
+    def upload(tenant_id, subject, filename, content):
+        payload = case.payload.model_copy(update={
+            "organization_id": f"qa-{tenant_id}", "original_filename": filename, "created_by": subject,
+        })
+        ready.wait()
+        return case.workflow.create_document(payload, content)
+
+    first_bytes, second_bytes = case.pdf, case.pdf + b" "
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        one = workers.submit(upload, case.tenant_id, case.owner, "Café.pdf", first_bytes)
+        two = workers.submit(upload, case.foreign_id, case.foreign, "Cafe\u0301.pdf", second_bytes)
+        first, second = one.result(timeout=10), two.result(timeout=10)
+    assert first.id != second.id
+    assert first.original_filename == "Café.pdf"
+    assert second.original_filename == "Cafe\u0301.pdf"
+    for owner, foreign, document, expected in (
+        (case.owner, case.foreign, first, first_bytes), (case.foreign, case.owner, second, second_bytes),
+    ):
+        assert case.workflow.get_content(document.id, actor_id=owner)[1] == expected
+        with pytest.raises(WorkflowError) as denied:
+            case.workflow.get_content(document.id, actor_id=foreign)
+        assert denied.value.status_code == 403
+    same_workspace = case.workflow.create_document(
+        case.payload.model_copy(update={"original_filename": "Cafe\u0301.pdf"}),
+        case.pdf,
+    )
+    assert same_workspace.id not in {first.id, second.id}
+    assert same_workspace.original_filename == second.original_filename
+    paths = list(case.storage.root.rglob("*/versions/*"))
+    assert len(paths) == 3
+    assert all(path.stat().st_mode & 0o777 == 0o400 for path in paths)
+
+
+def test_upload_storage_exhaustion_is_generic_and_does_not_charge(storage_workspaces, monkeypatch, caplog):
+    import errno
+
+    case = storage_workspaces
+    put = case.storage.put
+
+    class FailingSource(BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError(errno.ENOSPC, "synthetic private storage location")
+            return super().read(4)
+
+    def exhaust_storage(stream, **kwargs):
+        return put(FailingSource(stream.read()), **kwargs)
+
+    monkeypatch.setattr(case.storage, "put", exhaust_storage)
+    with TestClient(core_app) as http:
+        response = http.post(
+            "/documents", params={"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"},
+            headers={"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"},
+            content=case.pdf,
+        )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Document storage is temporarily unavailable"
+    assert "synthetic private storage location" not in caplog.text + response.text
+    with SessionLocal() as db:
+        assert db.scalar(select(DocumentEntity.id).filter_by(tenant_id=case.tenant_id)) is None
+        assert db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).files_uploaded_in_period == 0
+    assert not list(case.storage.root.rglob("*/versions/*"))
+
+
+def test_qa_st_01_billing_email_is_only_sent_after_the_payment_commits(paid_stripe_invoice, monkeypatch):
+    tenant_id, invoice = paid_stripe_invoice
+    payload = _stripe_event_payload("invoice.payment_succeeded", invoice)
+    event_id = json.loads(payload)["id"]
+    observations = []
+
+    def observe(_db, seen_event_id, *_args):
+        with SessionLocal() as reader:
+            paid = reader.scalar(select(BillingPaymentEntity.id).filter_by(tenant_id=tenant_id))
+            observations.append((seen_event_id, paid is not None))
+
+    def abort_before_commit(db):
+        if any(isinstance(item, BillingEventEntity) and item.provider_event_id == event_id
+               and item.status == "processed" for item in db.dirty):
+            raise RuntimeError("synthetic payment commit failure")
+
+    monkeypatch.setattr(billing_service, "_notify_billing_event", observe)
+    sqlalchemy_event.listen(SessionLocal.class_, "before_commit", abort_before_commit)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic payment commit failure"):
+            billing_service.receive_webhook(payload, "qa")
+    finally:
+        sqlalchemy_event.remove(SessionLocal.class_, "before_commit", abort_before_commit)
+
+    assert observations == []
+    with SessionLocal() as db:
+        assert db.scalar(select(BillingPaymentEntity.id).filter_by(tenant_id=tenant_id)) is None
+        assert db.scalar(select(BillingEventEntity.status).filter_by(provider_event_id=event_id)) == "failed"
+    assert not billing_service.receive_webhook(payload, "qa").duplicate
+    assert billing_service.receive_webhook(payload, "qa").duplicate
+    assert observations == [(event_id, True)]
+
+
+def test_qa_st_02_billing_mail_excludes_inactive_and_unrelated_admins(paid_stripe_invoice, monkeypatch):
+    tenant_id, invoice = paid_stripe_invoice
+    with SessionLocal.begin() as db:
+        foreign = TenantEntity(name="Unrelated", slug=f"unrelated-{uuid4()}")
+        db.add(foreign)
+        db.flush()
+        for label, workspace, status, deleted in (
+            ("current", tenant_id, "active", None),
+            ("suspended", tenant_id, "suspended", None),
+            ("removed", tenant_id, "offboarded", None),
+            ("deleted", tenant_id, "active", DateTimeService.utc_now()),
+            ("foreign", foreign.id, "active", None),
+        ):
+            db.add(TenantMemberEntity(
+                tenant_id=workspace, auth_user_id=f"{label}-{tenant_id}@example.test",
+                role="admin", status=status, deleted_at=deleted,
+            ))
+
+    recipients = []
+    monkeypatch.setattr(
+        "core_api.modules.billing.billing_service.request_billing_email",
+        lambda **message: recipients.append(message["recipient"]),
+    )
+    assert not billing_service.receive_webhook(_stripe_event_payload("invoice.payment_succeeded", invoice), "qa").duplicate
+    assert recipients == [f"current-{tenant_id}@example.test"]
+
+
+@pytest.fixture
+def qa_stripe_signed_route(subscription_webhook, monkeypatch):
+    tenant_id, event_id, original = subscription_webhook
+    payload = json.dumps(json.loads(original) | {"object": "event"}).encode()
+    secret = "synthetic-webhook-signing-value"
+    monkeypatch.setattr(core_settings, "STRIPE_SECRET_KEY", "sk_test_synthetic")
+    monkeypatch.setattr(core_settings, "STRIPE_RUNTIME_WEBHOOK_SECRET_FILE", None)
+    monkeypatch.setattr(core_settings, "STRIPE_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr(billing_service, "_get_provider", StripeBillingProvider)
+    return tenant_id, event_id, payload, secret
+
+
+def _qa_post_signed_webhook(http, payload, secret, *, age=0):
+    timestamp = str(int(DateTimeService.utc_now().timestamp()) - age)
+    mac = hmac_new(secret.encode(), timestamp.encode() + b"." + payload, sha256).hexdigest()
+    return http.post(
+        "/billing/webhooks/stripe", content=payload,
+        headers={"Stripe-Signature": f"t={timestamp},v1={mac}", "Content-Type": "application/json"},
+    )
+
+
+def test_qa_st_03_old_webhook_signature_does_not_create_an_event(qa_stripe_signed_route):
+    tenant_id, event_id, payload, secret = qa_stripe_signed_route
+    with TestClient(core_app) as http:
+        assert _qa_post_signed_webhook(http, payload, secret, age=3600).status_code == 400
+        with SessionLocal() as db:
+            assert db.scalar(select(BillingEventEntity.id).filter_by(provider_event_id=event_id)) is None
+            account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+            assert account.provider_subscription_id is None
+        assert _qa_post_signed_webhook(http, payload, secret).status_code == 200
+
+
+def test_qa_st_04_webhook_uses_rotated_file_without_recreating_provider(qa_stripe_signed_route, monkeypatch, tmp_path):
+    _, event_id, payload, old_secret = qa_stripe_signed_route
+    keyfile = tmp_path / "test-signing-key"
+    keyfile.write_text(old_secret, encoding="utf-8")
+    monkeypatch.setattr(core_settings, "STRIPE_RUNTIME_WEBHOOK_SECRET_FILE", str(keyfile))
+    provider = StripeBillingProvider()
+    monkeypatch.setattr(billing_service, "_get_provider", lambda: provider)
+
+    with TestClient(core_app) as http:
+        assert _qa_post_signed_webhook(http, payload, old_secret).status_code == 200
+        keyfile.write_text("synthetic-rotated-signing-value", encoding="utf-8")
+        assert _qa_post_signed_webhook(http, payload, old_secret).status_code == 400
+        current = _qa_post_signed_webhook(http, payload, "synthetic-rotated-signing-value")
+        assert current.status_code == 200 and current.json()["duplicate"] is True
+    with SessionLocal() as db:
+        assert len(db.scalars(select(BillingEventEntity.id).filter_by(provider_event_id=event_id)).all()) == 1
+
+
+def test_qa_st_05_webhook_audit_preserves_hash_without_sensitive_fields(paid_stripe_invoice):
+    tenant_id, invoice = paid_stripe_invoice
+    marker = "synthetic-private-value"
+    resource = invoice | {"customer_email": marker, "payment_method_details": {"sample": marker},
+                          "metadata": invoice["metadata"] | {"extra_private_value": marker}}
+    payload = _stripe_event_payload("invoice.payment_succeeded", resource)
+    assert not billing_service.receive_webhook(payload, "qa").duplicate
+    with SessionLocal() as db:
+        event_id = json.loads(payload)["id"]
+        row = db.scalars(select(BillingEventEntity).filter_by(provider_event_id=event_id)).one()
+        assert row.tenant_id == tenant_id and row.resource_id == invoice["id"]
+        assert row.payload_hash == sha256(payload).hexdigest()
+        assert marker not in json.dumps(row.payload_sanitized)
+        assert "metadata" not in row.payload_sanitized
+        assert "customer_email" not in row.payload_sanitized
+
+
+def test_qa_st_06_modern_expanded_invoice_uses_linked_customer_and_subscription(paid_stripe_invoice):
+    tenant_id, original = paid_stripe_invoice
+    changed = {key: value for key, value in original.items() if key not in {"metadata", "subscription", "customer"}}
+    changed["customer"] = {"id": original["customer"], "object": "customer"}
+    changed["parent"] = {
+        "type": "subscription_details",
+        "subscription_details": {"subscription": {"id": original["subscription"], "object": "subscription"}},
+    }
+    assert not billing_service.receive_webhook(_stripe_event_payload("invoice.payment_succeeded", changed), "qa").duplicate
+    with SessionLocal() as db:
+        row = db.scalars(select(BillingPaymentEntity).filter_by(tenant_id=tenant_id)).one()
+        assert row.provider_subscription_id == original["subscription"]
+        assert row.provider_payment_id == original["id"] and row.amount_paid_minor == original["amount_paid"]
+
+
+def test_qa_st_07_second_collection_failure_does_not_extend_grace(paid_stripe_invoice, monkeypatch):
+    tenant_id, original = paid_stripe_invoice
+    original = original | {"status": "open", "amount_paid": 0}
+    now = DateTimeService.utc_now()
+    monkeypatch.setattr(DateTimeService, "utc_now", staticmethod(lambda: now))
+    first = _stripe_event_payload("invoice.payment_failed", original)
+    assert not billing_service.receive_webhook(first, "qa").duplicate
+    with SessionLocal() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        assert account.status == "past_due"
+        deadline = account.grace_period_ends_at
+        assert deadline > now
+
+    now += timedelta(minutes=10)
+    second = _stripe_event_payload("invoice.payment_failed", original | {"id": f"in_again_{tenant_id.hex}"})
+    assert not billing_service.receive_webhook(second, "qa").duplicate
+    with SessionLocal() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        assert account.status == "past_due" and account.grace_period_ends_at == deadline
+        assert len(db.scalars(select(BillingPaymentEntity.id).filter_by(tenant_id=tenant_id)).all()) == 2
+
+
+def test_qa_st_08_pause_and_resume_in_same_period_preserve_usage(paid_stripe_invoice):
+    tenant_id, invoice = paid_stripe_invoice
+    with SessionLocal() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        assert account.files_uploaded_in_period == 7
+        start, end = account.usage_period_starts_at, account.current_period_ends_at
+    resource = {
+        "id": invoice["subscription"], "customer": invoice["customer"], "metadata": invoice["metadata"],
+        "current_period_start": int(start.timestamp()), "current_period_end": int(end.timestamp()),
+    }
+    for transition, status in (("paused", "paused"), ("resumed", "active")):
+        payload = _stripe_event_payload(f"customer.subscription.{transition}", resource | {"status": status})
+        assert not billing_service.receive_webhook(payload, "qa").duplicate
+        with SessionLocal() as db:
+            account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+            assert account.status == status
+            assert account.files_uploaded_in_period == 7 and account.usage_period_starts_at == start
+            assert BillingService._paid_access_enabled(account) == (status == "active")
+
+
+def test_qa_st_09_billing_idempotency_key_is_stable_and_scoped_by_recipient(paid_stripe_invoice, monkeypatch):
+    tenant_id, invoice = paid_stripe_invoice
+    recipients = [f"{role}-{tenant_id}@example.test" for role in ("first", "second")]
+    with SessionLocal.begin() as db:
+        db.add_all(TenantMemberEntity(tenant_id=tenant_id, auth_user_id=email, role="admin", status="active")
+                   for email in recipients)
+    delivered = []
+    monkeypatch.setattr("core_api.modules.billing.billing_service.request_billing_email",
+                        lambda **message: delivered.append((message["recipient"], message["idempotency_key"])))
+    payload = _stripe_event_payload("invoice.payment_succeeded", invoice)
+    event_id = json.loads(payload)["id"]
+
+    assert not billing_service.receive_webhook(payload, "qa").duplicate
+    assert billing_service.receive_webhook(payload, "qa").duplicate
+    assert sorted(delivered) == sorted(
+        (email, f"stripe:{event_id}:{sha256(email.encode()).hexdigest()[:16]}") for email in recipients
+    )
+
+
+def test_qa_st_14_valid_zero_amount_invoice_records_exact_currency_and_values(paid_stripe_invoice):
+    tenant_id, invoice = paid_stripe_invoice
+    payload = _stripe_event_payload("invoice.payment_succeeded", invoice | {
+        "amount_due": 0, "amount_paid": 0, "currency": "jpy",
+    })
+    assert not billing_service.receive_webhook(payload, "qa").duplicate
+    with SessionLocal() as db:
+        payment = db.scalars(select(BillingPaymentEntity).filter_by(tenant_id=tenant_id)).one()
+        assert (payment.currency, payment.amount_due_minor, payment.amount_paid_minor) == ("JPY", 0, 0)
+        assert payment.provider_payment_id == invoice["id"]
+
+
+def test_qa_st_15_signed_malformed_json_is_rejected_before_the_ledger(qa_stripe_signed_route):
+    tenant_id, event_id, payload, secret = qa_stripe_signed_route
+    assert payload.endswith(b"}")
+    with TestClient(core_app) as http:
+        assert _qa_post_signed_webhook(http, payload[:-1], secret).status_code == 400
+        with SessionLocal() as db:
+            assert db.scalar(select(BillingEventEntity.id).filter_by(provider_event_id=event_id)) is None
+            account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+            assert account.provider_subscription_id is None
+        assert _qa_post_signed_webhook(http, payload, secret).status_code == 200
+
+
+def _qa_create_signature_request(case, document, *, actor=None):
+    return case.workflow.create_request(SignatureRequestCreate(
+        document_id=document.id, expires_at=DateTimeService.utc_now() + timedelta(hours=1),
+        created_by=actor or case.owner,
+    ))
+
+
+def _qa_membership(db, tenant_id, actor):
+    return db.scalars(select(TenantMemberEntity).filter_by(tenant_id=tenant_id, auth_user_id=actor)).one()
+
+
+def _qa_set_member_document_scope(case, scope):
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).document_scope = scope
+
+
+def test_qa_pg_01_concurrent_first_signatures_create_one_billing_account(storage_workspaces):
+    tenant_id = storage_workspaces.foreign_id
+    ready = Barrier(2)
+
+    class AlignedSession(Session):
+        def scalar(self, statement, *args, **kwargs):
+            result = super().scalar(statement, *args, **kwargs)
+            if result is None and statement.column_descriptions[0]["expr"] is BillingAccountEntity:
+                ready.wait(timeout=5)
+            return result
+
+    concurrent_session = sessionmaker(bind=engine, class_=AlignedSession)
+
+    def consume(_):
+        with concurrent_session.begin() as db:
+            billing_service.consume_signature(db, tenant_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(consume, range(2)))
+
+    with SessionLocal() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=tenant_id)).one()
+        assert account.signatures_used == 2
+
+
+def test_qa_pg_02_membership_uuid_is_unique_per_workspace(storage_workspaces):
+    case = storage_workspaces
+    identity_id = uuid4()
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).auth_user_uuid = identity_id
+        _qa_membership(db, case.foreign_id, case.foreign).auth_user_uuid = identity_id
+
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.add(TenantMemberEntity(
+            tenant_id=case.tenant_id, auth_user_id="new-address@example.test", auth_user_uuid=identity_id,
+        ))
+        db.flush()
+    assert rejected.value.orig.sqlstate == "23505"
+    assert rejected.value.orig.diag.constraint_name == "uq_tenant_member_user_uuid"
+
+    with SessionLocal() as db:
+        memberships = db.scalars(select(TenantMemberEntity).filter_by(auth_user_uuid=identity_id)).all()
+        assert {row.tenant_id for row in memberships} == {case.tenant_id, case.foreign_id}
+
+
+def test_qa_pg_03_rejoin_keeps_membership_history_for_same_identity(storage_workspaces):
+    case = storage_workspaces
+    identity_id = uuid4()
+    with SessionLocal.begin() as db:
+        previous = _qa_membership(db, case.tenant_id, case.member)
+        previous.auth_user_uuid = identity_id
+        previous.deleted_at = DateTimeService.utc_now()
+        db.flush()
+        db.add(TenantMemberEntity(
+            tenant_id=case.tenant_id, auth_user_id="returning-address@example.test", auth_user_uuid=identity_id,
+        ))
+
+    with SessionLocal() as db:
+        memberships = db.scalars(select(TenantMemberEntity).filter_by(
+            tenant_id=case.tenant_id, auth_user_uuid=identity_id,
+        )).all()
+        assert len(memberships) == 2
+        assert {row.auth_user_id: row.deleted_at is None for row in memberships} == {
+            case.member: False, "returning-address@example.test": True,
+        }
+
+
+def test_qa_pg_04_document_audit_event_cannot_be_rewritten(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.execute(update(AuditEventEntity).where(AuditEventEntity.entity_id == document.id).values(action="other"))
+    assert rejected.value.orig.sqlstate == "23000"
+    with SessionLocal() as db:
+        audit = db.scalars(select(AuditEventEntity).filter_by(entity_id=document.id)).one()
+        assert audit.action == "document.uploaded"
+        assert audit.metadata_sanitized["sha256"] == sha256(case.pdf).hexdigest()
+
+
+@pytest.fixture
+def qa_signature_artifact(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    digest = sha256(case.pdf).hexdigest()
+    key, _ = case.storage.put(BytesIO(case.pdf), filename="signed.pdf", sha256=digest)
+    with SessionLocal.begin() as db:
+        signers = [
+            SignerEntity(
+                signature_request_id=request.id, auth_user_id=actor, name="QA signer", email=actor,
+                signing_token_hash=uuid4().hex, token_expires_at=request.expires_at,
+                status="signed" if actor == case.owner else "pending",
+            )
+            for actor in (case.owner, case.member)
+        ]
+        db.add_all(signers)
+        db.flush()
+        signature = SignatureEntity(
+            signature_request_id=request.id, signer_id=signers[0].id, auth_user_id=case.owner,
+            signed_at=DateTimeService.utc_now(), document_sha256=digest, evidence_json={},
+            artifact_storage_key=key, artifact_sha256=digest,
+        )
+        db.add(signature)
+        db.flush()
+        return case, request.id, signature.id, signers[1].id, key, digest
+
+
+def test_qa_pg_05_signature_cannot_be_physically_deleted(qa_signature_artifact):
+    case, _, signature_id, _, key, digest = qa_signature_artifact
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.execute(delete(SignatureEntity).where(SignatureEntity.id == signature_id))
+    assert rejected.value.orig.sqlstate == "23000"
+    with SessionLocal() as db:
+        assert db.get(SignatureEntity, signature_id).artifact_storage_key == key
+    with case.storage.get(key) as content:
+        assert sha256(content.read()).hexdigest() == digest
+
+
+def test_qa_pg_06_tenant_delete_preserves_documents_and_members_on_rollback(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.execute(delete(BillingAccountEntity).where(BillingAccountEntity.tenant_id == case.tenant_id))
+        db.execute(delete(TenantEntity).where(TenantEntity.id == case.tenant_id))
+    assert rejected.value.orig.sqlstate == "23503"
+    assert rejected.value.orig.diag.table_name == "documents"
+    with SessionLocal() as db:
+        assert _qa_membership(db, case.tenant_id, case.member).status == "active"
+        assert db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one().status == "active"
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+
+
+def test_qa_pg_07_only_one_signature_consumes_last_free_unit(storage_workspaces):
+    tenant_id = storage_workspaces.foreign_id
+    with SessionLocal.begin() as db:
+        db.add(BillingAccountEntity(
+            tenant_id=tenant_id, status="not_configured", signatures_used=4, free_signatures_limit=5,
+        ))
+    ready = Barrier(2)
+
+    def consume(_):
+        ready.wait(timeout=5)
+        try:
+            with SessionLocal.begin() as db:
+                billing_service.consume_signature(db, tenant_id)
+        except WorkflowError as exc:
+            return exc.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(consume, range(2))) == [200, 402]
+    with SessionLocal() as db:
+        assert db.scalars(select(BillingAccountEntity).filter_by(tenant_id=tenant_id)).one().signatures_used == 5
+
+
+def test_qa_pg_08_only_workspace_admin_can_download_during_export_window(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    assert case.workflow.get_content(document.id, actor_id=case.member)[1] == case.pdf
+    with SessionLocal.begin() as db:
+        tenant = db.get(TenantEntity, case.tenant_id)
+        tenant.workspace_closed_at = DateTimeService.utc_now() - timedelta(days=1)
+
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+    for actor, expected in ((case.member, 410), (case.foreign, 403)):
+        with pytest.raises(WorkflowError) as denied:
+            case.workflow.get_content(document.id, actor_id=actor)
+        assert denied.value.status_code == expected
+
+
+@pytest.fixture
+def qa_team_cycle(storage_workspaces):
+    case = storage_workspaces
+    with SessionLocal.begin() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.current_period_ends_at = DateTimeService.utc_now() + timedelta(days=7)
+        return SimpleNamespace(
+            case=case,
+            owner_id=_qa_membership(db, case.tenant_id, case.owner).id,
+            member_id=_qa_membership(db, case.tenant_id, case.member).id,
+            foreign_id=_qa_membership(db, case.foreign_id, case.foreign).id,
+        )
+
+
+def test_qa_pg_09_foreign_member_rejects_the_whole_seat_roster(qa_team_cycle):
+    team = qa_team_cycle
+    tenant_id = team.case.tenant_id
+    with pytest.raises(WorkflowError) as denied:
+        tenant_service.schedule_seat_roster(
+            tenant_id, TenantSeatRosterUpdate(member_ids=[team.owner_id, team.foreign_id]), team.case.owner,
+        )
+    assert denied.value.status_code == 422
+    with SessionLocal() as db:
+        assert db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=tenant_id)).first() is None
+
+    tenant_service.schedule_seat_roster(
+        tenant_id, TenantSeatRosterUpdate(member_ids=[team.owner_id, team.member_id]), team.case.owner,
+    )
+    with SessionLocal() as db:
+        roster = db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=tenant_id)).one()
+        assert set(roster.member_ids) == {str(team.owner_id), str(team.member_id)}
+
+
+def test_qa_pg_10_hidden_document_cannot_be_used_to_create_a_request(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    _qa_set_member_document_scope(case, "own")
+    with pytest.raises(WorkflowError) as hidden:
+        case.workflow.get_document(document.id, case.member)
+    assert hidden.value.status_code == 403
+    with pytest.raises(WorkflowError) as denied:
+        _qa_create_signature_request(case, document, actor=case.member)
+    assert denied.value.status_code == 403
+    with SessionLocal() as db:
+        assert db.scalars(select(SignatureRequestEntity).filter_by(document_id=document.id)).first() is None
+
+    own = case.workflow.create_document(case.payload.model_copy(update={"created_by": case.member}), case.pdf)
+    assert _qa_create_signature_request(case, own, actor=case.member).status == RequestStatus.DRAFT
+
+
+def test_qa_pg_11_document_read_access_does_not_allow_cancelling_another_request(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    assert case.workflow.get_document(document.id, case.member).id == document.id
+
+    with pytest.raises(WorkflowError) as denied:
+        case.workflow.cancel_request(request.id, case.member)
+    assert denied.value.status_code == 403
+    with SessionLocal() as db:
+        assert db.get(SignatureRequestEntity, request.id).status == RequestStatus.DRAFT.value
+    assert case.workflow.cancel_request(request.id, case.owner).status == RequestStatus.CANCELLED
+
+
+def test_qa_pg_12_signature_artifact_key_cannot_be_reused(qa_signature_artifact):
+    case, request_id, signature_id, second_signer_id, key, digest = qa_signature_artifact
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        db.add(SignatureEntity(
+            signature_request_id=request_id, signer_id=second_signer_id, auth_user_id=case.member,
+            signed_at=DateTimeService.utc_now(), document_sha256=digest, evidence_json={},
+            artifact_storage_key=key, artifact_sha256=digest,
+        ))
+        db.flush()
+    assert rejected.value.orig.sqlstate == "23505"
+    with SessionLocal() as db:
+        record = db.scalars(select(SignatureEntity).filter_by(artifact_storage_key=key)).one()
+        assert record.id == signature_id
+        assert record.artifact_sha256 == digest
+
+
+def test_qa_pg_13_seat_roster_updates_roll_back_if_audit_fails(qa_team_cycle, monkeypatch):
+    team = qa_team_cycle
+    tenant_id = team.case.tenant_id
+    tenant_service.schedule_seat_roster(
+        tenant_id, TenantSeatRosterUpdate(member_ids=[team.owner_id]), team.case.owner,
+    )
+    with SessionLocal() as db:
+        previous = db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=tenant_id)).one()
+        previous_id = previous.id
+
+    def fail_audit(*_args, **_kwargs):
+        raise RuntimeError("synthetic audit interruption")
+
+    monkeypatch.setattr(tenant_service, "_audit", fail_audit)
+    with pytest.raises(RuntimeError, match="synthetic audit interruption"):
+        tenant_service.schedule_seat_roster(
+            tenant_id, TenantSeatRosterUpdate(member_ids=[team.owner_id, team.member_id]), team.case.owner,
+        )
+
+    with SessionLocal() as db:
+        roster = db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=tenant_id)).one()
+        assert roster.id == previous_id
+        assert roster.member_ids == [str(team.owner_id)]
+
+
+def _qa_upload_version(case, document, content, *, actor=None):
+    return case.workflow.add_version(
+        document.id, filename="v2.pdf", content_type="application/pdf", actor_id=actor or case.owner,
+        content=content,
+    )
+
+
+def test_qa_upl_01_member_with_own_scope_cannot_write_another_members_document(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    _qa_set_member_document_scope(case, "own")
+
+    def unexpected_put(*_args, **_kwargs):
+        pytest.fail("Storage received a write for a document outside the member's scope")
+
+    monkeypatch.setattr(case.storage, "put", unexpected_put)
+    with pytest.raises(WorkflowError) as denied:
+        _qa_upload_version(case, document, case.pdf, actor=case.member)
+    assert denied.value.status_code == 403
+    assert case.workflow.get_document(document.id, case.owner).version == 1
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+
+
+def test_qa_upl_02_upload_rolls_back_if_visibility_changes_after_storage(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    put = case.storage.put
+
+    def restrict_after_put(*args, **kwargs):
+        receipt = put(*args, **kwargs)
+        _qa_set_member_document_scope(case, "own")
+        return receipt
+
+    monkeypatch.setattr(case.storage, "put", restrict_after_put)
+    with pytest.raises(WorkflowError) as denied:
+        _qa_upload_version(case, document, case.pdf + b"\n", actor=case.member)
+    assert denied.value.status_code == 403
+    assert case.workflow.get_document(document.id, case.owner).version == 1
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+def test_qa_upl_03_competing_uploads_persist_only_one_next_version(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    ready = Barrier(2)
+    put = case.storage.put
+
+    def aligned_put(*args, **kwargs):
+        result = put(*args, **kwargs)
+        ready.wait(timeout=5)
+        return result
+
+    def upload(content):
+        try:
+            result = _qa_upload_version(case, document, content)
+        except WorkflowError as exc:
+            return exc.status_code, content
+        assert result.version == 2
+        return 200, content
+
+    monkeypatch.setattr(case.storage, "put", aligned_put)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = dict(pool.map(upload, (case.pdf + b"\n", case.pdf + b"\r\n")))
+
+    assert set(responses) == {200, 409}
+    assert case.workflow.get_content(document.id, version=1, actor_id=case.owner)[1] == case.pdf
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == responses[200]
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 2
+
+
+def test_qa_upl_04_open_request_preserves_pdf_against_in_flight_version(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    with SessionLocal.begin() as db:
+        db.add(SignerEntity(
+            signature_request_id=request.id, auth_user_id=case.member, name="QA signer", email=case.member,
+            signing_token_hash=uuid4().hex, token_expires_at=request.expires_at, status="pending",
+        ))
+    put = case.storage.put
+
+    def open_after_put(*args, **kwargs):
+        result = put(*args, **kwargs)
+        assert case.workflow.open_request(request.id, case.owner).status == RequestStatus.OPEN
+        return result
+
+    monkeypatch.setattr(case.storage, "put", open_after_put)
+    with pytest.raises(WorkflowError) as frozen:
+        _qa_upload_version(case, document, case.pdf + b"\n")
+    assert frozen.value.status_code == 409
+    with SessionLocal() as db:
+        opened = db.get(SignatureRequestEntity, request.id)
+        assert opened.document_version == 1
+        assert opened.document_sha256 == sha256(case.pdf).hexdigest()
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+def test_qa_upl_05_download_current_and_previous_versions_keeps_distinct_hashes(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    version2 = case.pdf + b"\n"
+    path = f"/documents/{document.id}"
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+    with TestClient(core_app) as http:
+        saved = http.post(f"{path}/versions", params={"filename": "v2.pdf"}, headers=headers, content=version2)
+        assert saved.status_code == 200
+        assert saved.json()["version"] == 2
+        historical = http.get(f"{path}/download?version=1", headers=headers)
+        current = http.get(f"{path}/download", headers=headers)
+    for response, pdf in ((historical, case.pdf), (current, version2)):
+        assert response.status_code == 200
+        assert response.content == pdf
+        assert response.headers["X-Document-SHA256"] == sha256(pdf).hexdigest()
+
+
+def test_qa_upl_06_failed_version_storage_does_not_change_most_recent_pdf(storage_workspaces, monkeypatch, caplog):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    path = f"/documents/{document.id}"
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+
+    def temporarily_unavailable(*_args, **_kwargs):
+        raise ClientError({"Error": {"Code": "SlowDown", "Message": "synthetic private R2 diagnostic"}}, "PutObject")
+
+    monkeypatch.setattr(case.storage, "put", temporarily_unavailable)
+    with TestClient(core_app) as http:
+        failed = http.post(f"{path}/versions", headers=headers, params={"filename": "v2.pdf"}, content=case.pdf)
+        current = http.get(f"{path}/download", headers=headers)
+    assert failed.status_code == 503
+    assert failed.json() == {"detail": "Document storage is temporarily unavailable"}
+    assert "synthetic private R2 diagnostic" not in caplog.text
+    assert current.status_code == 200 and current.content == case.pdf
+    with SessionLocal() as db:
+        versions = db.scalars(select(DocumentVersionEntity).filter_by(document_id=document.id)).all()
+        assert [row.version for row in versions] == [1]
+
+
+def _qa_upload_params(case):
+    return {"organization_id": case.payload.organization_id, "title": "QA", "filename": "qa.pdf"}
+
+
+def test_qa_upl_10_valid_pdf_media_type_is_normalized_on_persistence(storage_workspaces):
+    case = storage_workspaces
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "Application/PDF; charset=binary"}
+    with TestClient(core_app) as http:
+        response = http.post("/documents", params=_qa_upload_params(case), headers=headers, content=case.pdf)
+        assert response.status_code == 201
+        assert response.json()["content_type"] == "application/pdf"
+        saved = http.get(f"/documents/{response.json()['id']}/download", headers=headers)
+    assert saved.status_code == 200 and saved.content == case.pdf
+
+
+def test_qa_upl_11_fragmented_body_without_content_length_persists_actual_size(storage_workspaces):
+    case = storage_workspaces
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+
+    async def fragments():
+        yield case.pdf[:11]
+        yield case.pdf[11:143]
+        yield case.pdf[143:]
+
+    async def upload():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core_app), base_url="http://test") as http:
+            return await http.post("/documents", params=_qa_upload_params(case), headers=headers, content=fragments())
+
+    response = asyncio.run(upload())
+    assert "content-length" not in response.request.headers
+    assert response.status_code == 201
+    with SessionLocal() as db:
+        document_id = db.scalars(select(DocumentEntity.id).where(DocumentEntity.tenant_id == case.tenant_id)).one()
+        persisted = db.scalars(select(DocumentVersionEntity).filter_by(document_id=document_id)).one()
+        assert str(document_id) == response.json()["id"]
+        assert persisted.size_bytes == len(case.pdf)
+        assert persisted.sha256 == sha256(case.pdf).hexdigest()
+
+
+def test_qa_upl_13_open_request_waits_for_an_uncommitted_version(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    with SessionLocal.begin() as db:
+        db.add(SignerEntity(
+            signature_request_id=request.id, auth_user_id=case.member, name="QA signer", email=case.member,
+            signing_token_hash=uuid4().hex, token_expires_at=request.expires_at, status="pending",
+        ))
+    uploaded, release = Event(), Event()
+    opening_backend = Queue()
+    load_document = case.workflow._document
+
+    def pause_version_commit(db):
+        if any(isinstance(item, AuditEventEntity) and item.action == "document.version_created"
+               and item.entity_id == document.id for item in db.new):
+            uploaded.set()
+            assert release.wait(10)
+
+    def observe_document_read(db, document_id, lock=False):
+        if uploaded.is_set() and not release.is_set():
+            opening_backend.put(db.scalar(text("SELECT pg_backend_pid()")))
+        return load_document(db, document_id, lock=lock)
+
+    def open_request():
+        try:
+            case.workflow.open_request(request.id, case.owner)
+        except WorkflowError as exc:
+            return exc.status_code
+        return 200
+
+    monkeypatch.setattr(case.workflow, "_document", observe_document_read)
+    sqlalchemy_event.listen(SessionLocal.class_, "before_commit", pause_version_commit)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            version = pool.submit(_qa_upload_version, case, document, case.pdf + b"\n")
+            try:
+                assert uploaded.wait(5)
+                opening = pool.submit(open_request)
+                pid = opening_backend.get(timeout=5)
+                deadline = monotonic() + 5
+                with SessionLocal() as observer:
+                    while not opening.done() and monotonic() < deadline:
+                        if observer.scalar(text("SELECT pg_blocking_pids(:pid)"), {"pid": pid}):
+                            break
+                        sleep(0.01)
+                    else:
+                        assert opening.done(), "The request did not find the document or wait for its lock"
+            finally:
+                release.set()
+            assert version.result(timeout=5).version == 2
+            assert opening.result(timeout=5) == 409
+    finally:
+        sqlalchemy_event.remove(SessionLocal.class_, "before_commit", pause_version_commit)
+
+    with SessionLocal() as db:
+        persisted = db.get(SignatureRequestEntity, request.id)
+        assert persisted.status == RequestStatus.DRAFT.value
+        assert persisted.document_version == 1
+        assert db.get(DocumentEntity, document.id).version == 2
+
+
+def test_qa_st_16_unknown_signed_event_is_recorded_without_financial_effect(qa_stripe_signed_route):
+    tenant_id, event_id, payload, secret = qa_stripe_signed_route
+    event = json.loads(payload)
+    event["type"] = "synthetic.unhandled_event"
+    payload = json.dumps(event).encode()
+    with SessionLocal() as db:
+        initial = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=tenant_id)).one()
+        state = (initial.status, initial.provider_subscription_id, initial.files_uploaded_in_period)
+    with TestClient(core_app) as http:
+        first = _qa_post_signed_webhook(http, payload, secret)
+        assert first.status_code == 200 and not first.json()["duplicate"]
+        second = _qa_post_signed_webhook(http, payload, secret)
+        assert second.status_code == 200 and second.json()["duplicate"]
+    with SessionLocal() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=tenant_id)).one()
+        assert (account.status, account.provider_subscription_id, account.files_uploaded_in_period) == state
+        assert db.scalars(select(BillingPaymentEntity).filter_by(tenant_id=tenant_id)).first() is None
+        logged = db.scalars(select(BillingEventEntity).filter_by(provider_event_id=event_id)).one()
+        assert logged.event_type == event["type"] and logged.payload_hash == sha256(payload).hexdigest()
+
+
+def test_qa_st_17_signed_event_with_non_object_resource_is_rejected(qa_stripe_signed_route):
+    tenant_id, event_id, payload, secret = qa_stripe_signed_route
+    event = json.loads(payload)
+    event["data"]["object"] = ["synthetic"]
+    with TestClient(core_app) as http:
+        response = _qa_post_signed_webhook(http, json.dumps(event).encode(), secret)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid Stripe webhook event"}
+    with SessionLocal() as db:
+        assert db.scalars(select(BillingEventEntity).filter_by(provider_event_id=event_id)).first() is None
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=tenant_id)).one()
+        assert account.provider_subscription_id is None
+
+
+def test_qa_st_19_missing_runtime_file_uses_configured_webhook_secret(qa_stripe_signed_route, monkeypatch, tmp_path):
+    tenant_id, event_id, payload, secret = qa_stripe_signed_route
+    monkeypatch.setattr(core_settings, "STRIPE_RUNTIME_WEBHOOK_SECRET_FILE", str(tmp_path / "missing"))
+    with TestClient(core_app) as http:
+        assert _qa_post_signed_webhook(http, payload, "different-synthetic-secret").status_code == 400
+        assert _qa_post_signed_webhook(http, payload, secret).status_code == 200
+    with SessionLocal() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=tenant_id)).one()
+        assert account.status == "active"
+        logged = db.scalars(select(BillingEventEntity).filter_by(provider_event_id=event_id)).one()
+        assert logged.status == "processed"
+
+
+def _qa_copy_document_version(original, **overrides):
+    values = {
+        field: getattr(original, field)
+        for field in (
+            "document_id", "version", "original_filename", "content_type",
+            "storage_key", "sha256", "size_bytes", "created_by",
+        )
+    }
+    return DocumentVersionEntity(**(values | overrides))
+
+
+def test_qa_pg_14_version_number_cannot_be_duplicated(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        original = db.scalars(select(DocumentVersionEntity).filter_by(document_id=document.id)).one()
+        db.add(_qa_copy_document_version(original, storage_key=uuid4().hex))
+        db.flush()
+    assert rejected.value.orig.sqlstate == "23505"
+    with SessionLocal() as db:
+        retained = db.scalars(select(DocumentVersionEntity).filter_by(document_id=document.id)).one()
+        assert retained.version == 1 and retained.sha256 == sha256(case.pdf).hexdigest()
+
+
+def test_qa_pg_15_version_storage_key_cannot_alias_another_document(storage_workspaces):
+    case = storage_workspaces
+    first = case.workflow.create_document(case.payload, case.pdf)
+    second = case.workflow.create_document(
+        case.payload.model_copy(update={"organization_id": f"qa-{case.foreign_id}", "created_by": case.foreign}),
+        case.pdf,
+    )
+    with pytest.raises(IntegrityError) as rejected, SessionLocal.begin() as db:
+        original = db.scalars(select(DocumentVersionEntity).filter_by(document_id=first.id)).one()
+        key = original.storage_key
+        db.add(_qa_copy_document_version(original, document_id=second.id, version=2, created_by=case.foreign))
+        db.flush()
+    assert rejected.value.orig.sqlstate == "23505"
+    with SessionLocal() as db:
+        retained = db.scalars(select(DocumentVersionEntity).filter_by(storage_key=key)).one()
+        assert retained.document_id == first.id
+        assert db.get(DocumentEntity, second.id).version == 1
+
+
+def test_qa_pg_16_failed_request_audit_rolls_back_insert(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("synthetic audit rollback")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(case.workflow, "_audit", unavailable)
+        with pytest.raises(RuntimeError, match="synthetic audit rollback"):
+            _qa_create_signature_request(case, document)
+    with SessionLocal() as db:
+        assert db.scalars(select(SignatureRequestEntity).filter_by(document_id=document.id)).first() is None
+    assert _qa_create_signature_request(case, document).status == RequestStatus.DRAFT
+
+
+def test_qa_pg_17_deleted_document_history_is_unavailable_and_other_workspace_retains_pdf(storage_workspaces):
+    case = storage_workspaces
+    own = case.workflow.create_document(case.payload, case.pdf)
+    foreign = case.workflow.create_document(
+        case.payload.model_copy(update={"organization_id": f"qa-{case.foreign_id}", "created_by": case.foreign}),
+        case.pdf,
+    )
+    _qa_upload_version(case, own, case.pdf + b"\n")
+    path = f"/documents/{own.id}/download?version=1"
+    headers = {"Authorization": f"Bearer {case.owner}"}
+    with TestClient(core_app) as http:
+        assert http.get(path, headers=headers).content == case.pdf
+        assert http.delete(f"/documents/{own.id}", headers=headers).status_code == 204
+        assert http.get(path, headers=headers).status_code == 404
+        assert http.get(
+            f"/documents/{foreign.id}/download", headers={"Authorization": f"Bearer {case.foreign}"},
+        ).content == case.pdf
+    with SessionLocal() as db:
+        versions = db.scalars(select(DocumentVersionEntity).filter_by(document_id=own.id)).all()
+        assert {version.version for version in versions} == {1, 2}
+
+
+def test_qa_upl_14_invalid_content_is_rejected_before_version_storage(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+
+    def unexpected_put(*_args, **_kwargs):
+        pytest.fail("The invalid PDF reached storage")
+
+    monkeypatch.setattr(case.storage, "put", unexpected_put)
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+    with TestClient(core_app) as http:
+        response = http.post(
+            f"/documents/{document.id}/versions", headers=headers,
+            params={"filename": "invalid.pdf"}, content=b"%PDF-1.7\n",
+        )
+    assert response.status_code == 415
+    assert case.workflow.get_document(document.id, case.owner).version == 1
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+
+
+def test_qa_upl_15_cancelled_request_keeps_previous_pdf_and_allows_new_version(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    assert case.workflow.cancel_request(request.id, case.owner).status == RequestStatus.CANCELLED
+    amended = case.pdf + b"\n"
+    assert _qa_upload_version(case, document, amended).version == 2
+    assert case.workflow.get_content(document.id, version=1, actor_id=case.owner)[1] == case.pdf
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == amended
+    with SessionLocal() as db:
+        record = db.get(SignatureRequestEntity, request.id)
+        assert record.status == "cancelled" and record.document_version == 1
+        assert record.document_sha256 == sha256(case.pdf).hexdigest()
+
+
+def test_qa_upl_16_version_filename_is_utf8_on_download(storage_workspaces):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    filename = "Revisão 合同.pdf"
+    headers = {"Authorization": f"Bearer {case.owner}", "Content-Type": "application/pdf"}
+    with TestClient(core_app) as http:
+        saved = http.post(
+            f"/documents/{document.id}/versions", params={"filename": filename}, headers=headers, content=case.pdf,
+        )
+        assert saved.status_code == 200
+        downloaded = http.get(f"/documents/{document.id}/download", headers=headers)
+    assert downloaded.status_code == 200 and downloaded.content == case.pdf
+    disposition = downloaded.headers["Content-Disposition"]
+    assert unquote(disposition.split("filename*=UTF-8''", 1)[1]) == filename
+    with SessionLocal() as db:
+        latest = db.scalars(select(DocumentVersionEntity).filter_by(document_id=document.id, version=2)).one()
+        assert latest.original_filename == filename
+
+
+def test_qa_upl_17_in_flight_version_is_discarded_when_workspace_closes(storage_workspaces, monkeypatch):
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    put = case.storage.put
+
+    def close_after_put(*args, **kwargs):
+        receipt = put(*args, **kwargs)
+        with SessionLocal.begin() as db:
+            tenant = db.get(TenantEntity, case.tenant_id)
+            tenant.workspace_closed_at = DateTimeService.utc_now()
+        return receipt
+
+    monkeypatch.setattr(case.storage, "put", close_after_put)
+    with pytest.raises(WorkflowError) as closed:
+        _qa_upload_version(case, document, case.pdf + b"\n")
+    assert closed.value.status_code == 410
+    assert case.workflow.get_document(document.id, case.owner).version == 1
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+    assert len(list(case.storage.root.rglob("*/versions/*"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("scope", "is_owner", "seconds", "fallback", "visible"),
+    [
+        pytest.param("own", True, -1, False, False, id="qa400-ws-01-own-before-history-reset"),
+        pytest.param("own", True, 0, False, True, id="qa400-ws-02-own-at-history-reset"),
+        pytest.param("own", True, 1, False, True, id="qa400-ws-03-own-after-history-reset"),
+        pytest.param("since_joined", False, -1, False, False, id="qa400-ws-04-document-before-invitation"),
+        pytest.param("since_joined", False, 0, False, True, id="qa400-ws-05-document-at-invitation"),
+        pytest.param("since_joined", False, -1, True, False, id="qa400-ws-06-legacy-join-before-membership"),
+        pytest.param("since_joined", False, 0, True, True, id="qa400-ws-07-legacy-join-at-membership"),
+        pytest.param("all", False, -1, False, True, id="qa400-ws-08-team-history-explicitly-allowed"),
+    ],
+)
+def test_extended_document_visibility_has_equal_listing_and_download_cutoffs(
+    storage_workspaces, scope, is_owner, seconds, fallback, visible,
+):
+    case = storage_workspaces
+    actor = case.member if is_owner else case.owner
+    document = case.workflow.create_document(case.payload.model_copy(update={"created_by": actor}), case.pdf)
+    joined_at = DateTimeService.utc_now()
+    with SessionLocal.begin() as db:
+        member = _qa_membership(db, case.tenant_id, case.member)
+        member.document_scope = scope
+        member.joined_at = None if fallback else joined_at
+        member.created_at = joined_at
+        member.own_files_since = joined_at if scope == "own" else None
+        db.get(DocumentEntity, document.id).created_at = joined_at + timedelta(seconds=seconds)
+
+    assert (document.id in {item.id for item in case.workflow.list_documents(case.member)}) == visible
+    if visible:
+        assert case.workflow.get_content(document.id, actor_id=case.member)[1] == case.pdf
+    else:
+        with pytest.raises(WorkflowError) as denied:
+            case.workflow.get_content(document.id, actor_id=case.member)
+        assert denied.value.status_code == 403
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("add version", id="qa400-ws-09-auditor-version"),
+        pytest.param("create request", id="qa400-ws-10-auditor-signature-request"),
+        pytest.param("delete", id="qa400-ws-11-auditor-delete"),
+        pytest.param("schedule seats", id="qa400-ws-12-auditor-seat-roster"),
+        pytest.param("change permission", id="qa400-ws-13-auditor-permission"),
+        pytest.param("checkout", id="qa400-ws-14-auditor-checkout"),
+    ],
+)
+def test_extended_auditor_keeps_read_access_without_mutating_workspace(qa_team_cycle, operation):
+    team = qa_team_cycle
+    case = team.case
+    owned = case.payload.model_copy(update={"created_by": case.member})
+    document = case.workflow.create_document(owned, case.pdf)
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).role = "auditor"
+
+    actions = {
+        "add version": lambda: _qa_upload_version(case, document, case.pdf, actor=case.member),
+        "create request": lambda: _qa_create_signature_request(case, document, actor=case.member),
+        "delete": lambda: case.workflow.delete_document(document.id, case.member),
+        "schedule seats": lambda: tenant_service.schedule_seat_roster(
+            case.tenant_id, TenantSeatRosterUpdate(member_ids=[team.owner_id]), case.member,
+        ),
+        "change permission": lambda: tenant_service.update_document_scope(
+            case.tenant_id, team.owner_id, "own", case.member,
+        ),
+        "checkout": lambda: BillingService(FakeBillingProvider()).create_checkout(
+            case.tenant_id, case.member, "rubrica_base", "month",
+        ),
+    }
+    with pytest.raises(WorkflowError) as denied:
+        actions[operation]()
+    assert denied.value.status_code == 403
+    assert case.workflow.get_content(document.id, actor_id=case.member)[1] == case.pdf
+    with SessionLocal() as db:
+        assert db.get(DocumentEntity, document.id).version == 1
+        assert db.scalars(select(SignatureRequestEntity).filter_by(document_id=document.id)).first() is None
+        assert db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=case.tenant_id)).first() is None
+        assert db.get(TenantMemberEntity, team.owner_id).document_scope == "all"
+        assert db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one().provider_customer_id is None
+
+
+@pytest.mark.parametrize(
+    ("offset_microseconds", "retry"),
+    [
+        pytest.param(-1, False, id="qa400-ws-15-roster-just-before-cutover"),
+        pytest.param(0, False, id="qa400-ws-16-roster-at-cutover"),
+        pytest.param(1, False, id="qa400-ws-17-roster-first-read-after-cutover"),
+        pytest.param(0, True, id="qa400-ws-18-roster-retry-preserves-application-time"),
+    ],
+)
+def test_extended_cutover_preserves_members_outside_the_roster(qa_team_cycle, monkeypatch, offset_microseconds, retry):
+    team = qa_team_cycle
+    case = team.case
+    now = DateTimeService.utc_now()
+    monkeypatch.setattr(DateTimeService, "utc_now", staticmethod(lambda: now))
+    tenant_service.schedule_seat_roster(
+        case.tenant_id, TenantSeatRosterUpdate(member_ids=[team.owner_id]), case.owner,
+    )
+    with SessionLocal.begin() as db:
+        roster = db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=case.tenant_id)).one()
+        cutover = roster.cycle_starts_at
+        for status in ("pending", "offboarded"):
+            db.add(TenantMemberEntity(tenant_id=case.tenant_id, auth_user_id=f"{status}@example.test", status=status))
+
+    now = cutover + timedelta(microseconds=offset_microseconds)
+    with SessionLocal.begin() as db:
+        tenant_service.apply_due_seat_roster(db, case.tenant_id)
+    if retry:
+        now += timedelta(seconds=2)
+        with SessionLocal.begin() as db:
+            tenant_service.apply_due_seat_roster(db, case.tenant_id)
+
+    with SessionLocal() as db:
+        roster = db.scalars(select(TenantSeatRosterEntity).filter_by(tenant_id=case.tenant_id)).one()
+        applied = offset_microseconds >= 0
+        assert roster.status == ("applied" if applied else "scheduled")
+        assert roster.applied_at == (cutover + timedelta(microseconds=offset_microseconds) if applied else None)
+        assert db.get(TenantMemberEntity, team.member_id).status == ("without_seat" if applied else "active")
+        assert db.get(TenantMemberEntity, team.owner_id).status == "active"
+        assert db.get(TenantMemberEntity, team.foreign_id).status == "active"
+        for state in ("pending", "offboarded"):
+            assert _qa_membership(db, case.tenant_id, f"{state}@example.test").status == state
+
+
+@pytest.mark.parametrize(
+    "branch_closed",
+    [
+        pytest.param(False, id="qa400-ws-19-open-branch-blocks-parent-closure"),
+        pytest.param(True, id="qa400-ws-20-closed-branch-allows-parent-closure"),
+    ],
+)
+def test_extended_organization_closure_checks_child_workspaces(storage_workspaces, branch_closed):
+    from toolbox.seeds.staging_workspace_scenarios import _fixture_cnpj
+
+    case = storage_workspaces
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    branch_closed_at = DateTimeService.utc_now() if branch_closed else None
+    with SessionLocal.begin() as db:
+        company = db.get(TenantEntity, case.tenant_id)
+        branch = db.get(TenantEntity, case.foreign_id)
+        index = 700_000 + 2 * int(branch_closed)
+        for position, tenant in enumerate((company, branch), index):
+            encrypted, lookup, masked = protect_cnpj(_fixture_cnpj(position))
+            tenant.kind = "business"
+            tenant.legal_name = tenant.name
+            tenant.registration_country = "BR"
+            tenant.registration_type = "BR_CNPJ"
+            tenant.registration_value_encrypted = encrypted
+            tenant.registration_lookup_hmac = lookup
+            tenant.registration_masked = masked
+        company.closure_requested_at = DateTimeService.utc_now()
+        branch.parent_workspace_id = company.id
+        branch.workspace_closed_at = branch_closed_at
+
+    if branch_closed:
+        tenant_service.close_workspace(case.tenant_id, case.owner)
+    else:
+        with pytest.raises(WorkflowError, match="branches") as denied:
+            tenant_service.close_workspace(case.tenant_id, case.owner)
+        assert denied.value.status_code == 409
+
+    with SessionLocal() as db:
+        assert (db.get(TenantEntity, case.tenant_id).workspace_closed_at is not None) == branch_closed
+        assert db.get(TenantEntity, case.foreign_id).workspace_closed_at == branch_closed_at
+        assert db.get(SignatureRequestEntity, request.id).status == ("cancelled" if branch_closed else "draft")
+        assert db.get(DocumentEntity, document.id).deleted_at is None
+    assert case.workflow.get_content(document.id, actor_id=case.owner)[1] == case.pdf
+
+
+@pytest.mark.parametrize(
+    ("status", "grace_microseconds", "paid"),
+    [
+        pytest.param("past_due", 1, True, id="qa400-bl-01-last-microsecond-in-grace"),
+        pytest.param("past_due", 0, False, id="qa400-bl-02-grace-at-exact-deadline"),
+        pytest.param("past_due", -1, False, id="qa400-bl-03-grace-ended"),
+        pytest.param("past_due", None, False, id="qa400-bl-04-grace-unconfigured"),
+        pytest.param("active", -1, True, id="qa400-bl-05-active-with-historic-grace"),
+        pytest.param("paused", 1, False, id="qa400-bl-06-paused-despite-future-grace"),
+        pytest.param("unpaid", 1, False, id="qa400-bl-07-unpaid-despite-future-grace"),
+        pytest.param("cancelled", 1, False, id="qa400-bl-08-cancelled-despite-future-grace"),
+    ],
+)
+def test_extended_billing_api_and_signature_consumption_agree_at_grace_boundary(
+    storage_workspaces, monkeypatch, status, grace_microseconds, paid,
+):
+    case = storage_workspaces
+    now = DateTimeService.utc_now()
+    monkeypatch.setattr(DateTimeService, "utc_now", staticmethod(lambda: now))
+    with SessionLocal.begin() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.status = status
+        account.grace_period_ends_at = (
+            now + timedelta(microseconds=grace_microseconds) if grace_microseconds is not None else None
+        )
+        account.signatures_used = 4
+        account.files_uploaded_in_period = 2
+
+    before = billing_service.account(case.tenant_id, case.owner)
+    assert before.trusted_timestamp == before.email_invitations_enabled == paid
+    assert before.files_remaining == (218 if paid else None)
+    assert before.signatures_remaining == (None if paid else 1)
+    with SessionLocal.begin() as db:
+        billing_service.consume_signature(db, case.tenant_id)
+        assert billing_service.signature_mode_enabled(db, case.tenant_id, "serpro_timestamp") == paid
+    after = billing_service.account(case.tenant_id, case.owner)
+    assert after.signatures_used == (4 if paid else 5)
+    assert after.files_uploaded_in_period == 2
+
+
+@pytest.mark.parametrize(
+    ("product", "status", "seats", "lifetime", "plan", "expected_seats", "files"),
+    [
+        pytest.param("rubrica_mvp", "active", 30, False, "rubrica_base", 1, 20, id="qa400-bl-09-legacy-essential-ignores-seats"),
+        pytest.param("rubrica_intermediate", "active", 5, False, "rubrica_intermediate", 5, 120, id="qa400-bl-10-professional-paid-extras"),
+        pytest.param("rubrica_team", "active", 2, False, "rubrica_team", 10, 220, id="qa400-bl-11-team-capacity-floor"),
+        pytest.param("rubrica_base", "cancelled", 15, True, "rubrica_lifetime", 10, None, id="qa400-bl-12-lifetime-survives-stripe-cancellation"),
+    ],
+)
+def test_extended_billing_capacity_and_entitlements_are_scoped(
+    storage_workspaces, product, status, seats, lifetime, plan, expected_seats, files,
+):
+    case = storage_workspaces
+    with SessionLocal.begin() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.status = status
+        account.current_product_code = product
+        account.contracted_seats = seats
+        account.complimentary_lifetime = lifetime
+        account.files_uploaded_in_period = 4
+    own = billing_service.account(case.tenant_id, case.owner)
+    assert (own.plan_code, own.contracted_seats, own.files_limit) == (plan, expected_seats, files)
+    assert own.files_remaining == (None if files is None else files - 4)
+    assert own.unlimited_files == own.unlimited_signatures == lifetime
+    assert own.team_management == (plan != "rubrica_base")
+    foreign = billing_service.account(case.foreign_id, case.foreign)
+    assert (foreign.plan_code, foreign.contracted_seats, foreign.signatures_remaining) == ("rubrica_free", 1, 5)
+
+
+@pytest.fixture
+def extended_signing_round(storage_workspaces, monkeypatch):
+    from core_api.modules.signature_request import database_workflow_service as workflow_module
+
+    case = storage_workspaces
+    clock = SimpleNamespace(now=DateTimeService.utc_now())
+    monkeypatch.setattr(DateTimeService, "utc_now", staticmethod(lambda: clock.now))
+    identity = identity_client.IdentitySummary(
+        account_status="active", identifier_type="BR_CPF", issuing_country="BR", masked_display="••••0000",
+    )
+    monkeypatch.setattr(workflow_module, "identity_summary", lambda *_args: identity)
+    monkeypatch.setattr(workflow_module, "send_signature_invitation", lambda **_invitation: None)
+    with SessionLocal.begin() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.status = "not_configured"
+        account.current_product_code = None
+        _qa_membership(db, case.tenant_id, case.member).status = "inactive"
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    first, second = (f"{label}-{uuid4().hex}@example.test" for label in ("primary-signer", "secondary-signer"))
+    signers = [
+        case.workflow.add_signer(request.id, SignerCreate(name=label, email=email), case.owner)
+        for label, email in (("Primary signer", first), ("Secondary signer", second))
+    ]
+    case.workflow.open_request(request.id, case.owner)
+    link = case.workflow.create_signing_link(request.id, case.owner)
+    token = urlsplit(link.signing_url).path.rsplit("/", 1)[1]
+    return SimpleNamespace(
+        case=case, document=document, request=request, signers=signers, first=first, second=second, token=token,
+        stamp=StampPosition(page=1, x=0.2, y=0.2, width=0.3, height=0.1),
+        clock=clock, workflow_module=workflow_module,
+    )
+
+
+def _extended_signature_rows(round_):
+    with SessionLocal() as db:
+        operations = db.scalars(select(SignatureOperationEntity).filter_by(signature_request_id=round_.request.id)).all()
+        signatures = db.scalars(select(SignatureEntity).filter_by(signature_request_id=round_.request.id)).all()
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=round_.case.tenant_id)).one()
+        return operations, signatures, account.signatures_used
+
+
+@pytest.mark.parametrize(
+    ("scenario", "status"),
+    [
+        pytest.param("no consent", 400, id="qa400-sg-01-consent-required"),
+        pytest.param("pending identity", 409, id="qa400-sg-02-pending-identity-cannot-sign"),
+        pytest.param("expired", 410, id="qa400-sg-03-signing-deadline-exact"),
+        pytest.param("cancelled", 409, id="qa400-sg-04-cancelled-request-cannot-sign"),
+        pytest.param("revoked", 410, id="qa400-sg-05-revoked-signer-cannot-sign"),
+        pytest.param("different identity", 403, id="qa400-sg-06-link-requires-invited-identity"),
+        pytest.param("no stamp", 422, id="qa400-sg-07-stamp-placement-required"),
+    ],
+)
+def test_extended_signing_preconditions_leave_frozen_pdf_and_quota_intact(extended_signing_round, monkeypatch, scenario, status):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    if scenario == "expired":
+        round_.clock.now = round_.request.expires_at
+    elif scenario == "cancelled":
+        workflow.cancel_request(round_.request.id, round_.case.owner)
+    elif scenario == "revoked":
+        workflow.revoke_signer_link(round_.request.id, round_.signers[0].id, round_.case.owner)
+    elif scenario == "pending identity":
+        monkeypatch.setattr(round_.workflow_module, "identity_summary",
+                            lambda *_args: identity_client.IdentitySummary(account_status="pending"))
+    with pytest.raises(WorkflowError) as rejected:
+        workflow.sign(
+            round_.token, round_.case.foreign if scenario == "different identity" else round_.first,
+            scenario != "no consent", None if scenario == "no stamp" else round_.stamp,
+        )
+    assert rejected.value.status_code == status
+    assert _extended_signature_rows(round_) == ([], [], 0)
+    assert workflow.get_content(round_.document.id, actor_id=round_.case.owner)[1] == round_.case.pdf
+    if scenario == "revoked":
+        assert workflow.sign(round_.token, round_.second, True, round_.stamp).status.value == "signed"
+        operations, signatures, used = _extended_signature_rows(round_)
+        assert len(operations) == len(signatures) == used == 1
+        assert signatures[0].auth_user_id == round_.second
+
+
+@pytest.mark.parametrize(
+    ("interruption", "ready", "objects_after_failure"),
+    [
+        pytest.param("read", False, 0, id="qa400-sg-08-read-fails-and-retries"),
+        pytest.param("put", False, 0, id="qa400-sg-09-artifact-write-fails-and-retries"),
+        pytest.param("finalize", True, 1, id="qa400-sg-10-audit-rollback-reuses-artifact"),
+        pytest.param("acknowledgement", True, 1, id="qa400-sg-11-lost-artifact-commit-acknowledgement"),
+        pytest.param("record", False, 0, id="qa400-sg-12-unrecorded-artifact-is-compensated"),
+        pytest.param("discard", False, 1, id="qa400-sg-13-compensation-failure-does-not-block-retry"),
+    ],
+)
+def test_extended_signature_recovers_after_failures_at_persistence_boundaries(
+    extended_signing_round, monkeypatch, interruption, ready, objects_after_failure,
+):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    storage = round_.case.storage
+
+    def interruption_error(*_args, **_kwargs):
+        raise RuntimeError("synthetic processing interruption")
+
+    with monkeypatch.context() as changes:
+        if interruption in {"read", "put"}:
+            changes.setattr(storage, "get" if interruption == "read" else "put", interruption_error)
+        elif interruption == "finalize":
+            audit = workflow._audit
+
+            def fail_audit(db, request, actor, action, *details):
+                if action == "signature.completed":
+                    interruption_error()
+                return audit(db, request, actor, action, *details)
+
+            changes.setattr(workflow, "_audit", fail_audit)
+        elif interruption == "acknowledgement":
+            record = workflow._record_signature_artifact
+
+            def lose_acknowledgement(*args):
+                record(*args)
+                interruption_error()
+
+            changes.setattr(workflow, "_record_signature_artifact", lose_acknowledgement)
+        else:
+            changes.setattr(workflow, "_record_signature_artifact", interruption_error)
+            if interruption == "discard":
+                def fail_cleanup(_key):
+                    raise OSError("synthetic cleanup interruption")
+                changes.setattr(storage, "discard_uncommitted", fail_cleanup)
+        with pytest.raises(RuntimeError, match="synthetic processing interruption"):
+            workflow.sign(round_.token, round_.first, True, round_.stamp)
+
+    operations, signatures, used = _extended_signature_rows(round_)
+    operation, = operations
+    assert signatures == [] and used == 0
+    assert operation.status == ("artifact_ready" if ready else "failed")
+    assert len(list(storage.root.rglob("*/signed-artifacts/*"))) == objects_after_failure
+    if ready:
+        with storage.get(operation.artifact_storage_key) as persisted:
+            assert sha256(persisted.read()).hexdigest() == operation.artifact_sha256
+
+    assert workflow.sign(round_.token, round_.first, True, round_.stamp).status.value == "signed"
+    operations, signatures, used = _extended_signature_rows(round_)
+    completed, = operations
+    signature, = signatures
+    assert used == 1 and completed.id == operation.id and completed.status == "completed"
+    assert completed.attempt_count == (1 if ready else 2)
+    if ready:
+        assert signature.artifact_storage_key == operation.artifact_storage_key
+    with storage.get(signature.artifact_storage_key) as result:
+        assert signature.artifact_sha256 == sha256(result.read()).hexdigest()
+
+
+def test_qa400_sg_14_two_signatures_complete_one_round_and_replay_does_not_consume_quota(extended_signing_round):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert workflow.get_request(round_.request.id, round_.case.owner).status == RequestStatus.OPEN
+    round_.clock.now += timedelta(seconds=1)
+    workflow.sign(round_.token, round_.second, True, round_.stamp)
+    assert workflow.get_request(round_.request.id, round_.case.owner).status == RequestStatus.COMPLETED
+    workflow.sign(round_.token, round_.first, True, round_.stamp)
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert len(operations) == len(signatures) == used == 2
+    assert {record.auth_user_id for record in signatures} == {round_.first, round_.second}
+
+
+def test_qa400_sg_15_pending_signer_download_matches_the_latest_signed_artifact(extended_signing_round):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    workflow.sign(round_.token, round_.first, True, round_.stamp)
+    _, records, _ = _extended_signature_rows(round_)
+    signed, = records
+    _, digest, stream = workflow.signing_signed_document_stream(round_.token, round_.second)
+    content = b"".join(stream)
+    assert digest == signed.artifact_sha256 == sha256(content).hexdigest()
+    pdf = PdfReader(BytesIO(content))
+    assert pdf.metadata["/RubricaOriginalSHA256"] == sha256(round_.case.pdf).hexdigest()
+    evidence = json.loads(pdf.metadata["/RubricaEvidenceJSON"])
+    assert [item["signer_name"] for item in evidence] == ["Primary signer"]
+
+
+def test_qa400_sg_16_empty_round_serves_only_the_original_pdf(extended_signing_round):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    with pytest.raises(WorkflowError) as missing:
+        workflow.signing_signed_document_stream(round_.token, round_.first)
+    assert missing.value.status_code == 404
+    metadata, original = workflow.signing_document_stream(round_.token, round_.first)
+    assert b"".join(original) == round_.case.pdf
+    assert metadata.sha256 == sha256(round_.case.pdf).hexdigest()
+
+
+def test_qa400_sg_17_link_rotation_preserves_pdf_but_retires_the_previous_link(extended_signing_round):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    link = workflow.create_signing_link(round_.request.id, round_.case.owner)
+    token = urlsplit(link.signing_url).path.rsplit("/", 1)[1]
+    with pytest.raises(WorkflowError) as previous:
+        workflow.signing_document_stream(round_.token, round_.first)
+    assert previous.value.status_code == 404
+    _, fresh = workflow.signing_document_stream(token, round_.first)
+    assert b"".join(fresh) == round_.case.pdf
+    assert _extended_signature_rows(round_) == ([], [], 0)
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        pytest.param("cancel request", 409, id="qa400-sg-18-cancel-during-artifact-write"),
+        pytest.param("revoke signer", 410, id="qa400-sg-19-revoke-during-artifact-write"),
+        pytest.param("close workspace", 410, id="qa400-sg-20-close-during-artifact-write"),
+    ],
+)
+def test_extended_in_flight_signature_cannot_bypass_lifecycle_changes(extended_signing_round, monkeypatch, change, status):
+    round_ = extended_signing_round
+    case = round_.case
+    put = case.storage.put
+
+    def change_access(*args, **kwargs):
+        receipt = put(*args, **kwargs)
+        if change == "cancel request":
+            case.workflow.cancel_request(round_.request.id, case.owner)
+        elif change == "revoke signer":
+            case.workflow.revoke_signer_link(round_.request.id, round_.signers[0].id, case.owner)
+        else:
+            with SessionLocal.begin() as db:
+                db.get(TenantEntity, case.tenant_id).workspace_closed_at = DateTimeService.utc_now()
+        return receipt
+
+    monkeypatch.setattr(case.storage, "put", change_access)
+    with pytest.raises(WorkflowError) as denied:
+        case.workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert denied.value.status_code == status
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert signatures == [] and used == 0
+    assert len(operations) == 1
+    with SessionLocal() as db:
+        signer = db.get(SignerEntity, round_.signers[0].id)
+        assert signer.status != "signed"
+    assert case.workflow.get_content(round_.document.id, actor_id=case.owner)[1] == case.pdf
+    if change == "revoke signer":
+        monkeypatch.setattr(case.storage, "put", put)
+        assert case.workflow.sign(round_.token, round_.second, True, round_.stamp).status.value == "signed"
+        _, signatures, used = _extended_signature_rows(round_)
+        assert used == 1 and [item.auth_user_id for item in signatures] == [round_.second]
+
+
+@pytest.fixture
+def expanded_outbox():
+    from eventing_api.infrastructure.database.connection import SessionLocal as EventSession
+    from eventing_api.modules.outbox.outbox_entity import OutboxEvent
+    from eventing_api.modules.outbox.outbox_repository import OutboxRepository
+    from eventing_api.modules.outbox.outbox_schema import EventIn
+    from eventing_api.modules.outbox.outbox_service import outbox_service
+
+    prefix = f"qa-outbox-{uuid4().hex}"
+
+    def register(db, suffix, **kwargs):
+        return outbox_service.register(
+            EventIn(event_type=f"{prefix}.{suffix}", source="pytest", **kwargs), OutboxRepository(db),
+        )
+
+    yield SimpleNamespace(
+        session=EventSession, register=register, repository=OutboxRepository, entity=OutboxEvent, prefix=prefix,
+    )
+    with EventSession.begin() as db:
+        db.execute(delete(OutboxEvent).where(OutboxEvent.event_type.startswith(f"{prefix}.")))
+
+
+def test_qa400_dn_07_outbox_does_not_replace_an_existing_event_on_duplicate_id(expanded_outbox):
+    outbox = expanded_outbox
+    event_id = uuid4()
+    with outbox.session.begin() as db:
+        outbox.register(db, "registered", event_id=event_id, payload={"value": "first"})
+    with pytest.raises(IntegrityError) as rejected, outbox.session.begin() as db:
+        outbox.register(db, "other", event_id=event_id, payload={"value": "second"})
+    assert rejected.value.orig.sqlstate == "23505"
+    with outbox.session() as db:
+        event = outbox.repository(db).get(event_id)
+        assert event.payload == {"value": "first"}
+        assert event.event_type == f"{outbox.prefix}.registered"
+
+
+def test_qa400_dn_08_outbox_rollback_cancels_only_the_uncommitted_event(expanded_outbox):
+    outbox = expanded_outbox
+    with outbox.session.begin() as db:
+        first = outbox.register(db, "persistent").event_id
+    with pytest.raises(RuntimeError, match="synthetic rollback"), outbox.session.begin() as db:
+        cancelled = outbox.register(db, "uncommitted").event_id
+        raise RuntimeError("synthetic rollback")
+    with outbox.session() as db:
+        repo = outbox.repository(db)
+        assert repo.get(first) is not None
+        assert repo.get(cancelled) is None
+
+
+def test_qa400_dn_09_outbox_counts_events_only_within_the_requested_family(expanded_outbox):
+    outbox = expanded_outbox
+    with outbox.session.begin() as db:
+        outbox.register(db, "auth.login").mark_published()
+        outbox.register(db, "auth.recovery")
+        outbox.register(db, "notification.failed").mark_failed("synthetic interruption")
+    with outbox.session() as db:
+        repo = outbox.repository(db)
+        family = f"{outbox.prefix}.auth"
+        assert repo.status_counts(event_type_prefix=family) == {"pending": 1, "published": 1}
+        assert repo.event_type_counts(event_type_prefix=family) == {f"{family}.login": 1, f"{family}.recovery": 1}
+        assert [event.event_type for event in repo.list(status="pending", event_type_prefix=family)] == [
+            f"{family}.recovery",
+        ]
+
+
+def test_qa400_dn_10_outbox_preserves_source_time_and_explicit_topic(expanded_outbox, monkeypatch):
+    outbox = expanded_outbox
+    now = DateTimeService.utc_now()
+    occurred_at = now - timedelta(minutes=15)
+    monkeypatch.setattr(DateTimeService, "utc_now", staticmethod(lambda: now))
+    with outbox.session.begin() as db:
+        identifier = outbox.register(
+            db, "delayed", occurred_at=occurred_at, topic="qa.explicit", version=2,
+        ).event_id
+    with outbox.session() as db:
+        persisted = outbox.repository(db).get(identifier)
+        assert persisted.topic == "qa.explicit" and persisted.version == 2
+        assert persisted.occurred_at == occurred_at
+        assert persisted.available_at == now
+
+
+def test_qa400_dn_11_outbox_publication_clears_prior_error_but_preserves_attempts(expanded_outbox):
+    outbox = expanded_outbox
+    with outbox.session.begin() as db:
+        event = outbox.register(db, "recoverable")
+        event.mark_failed("e" * 2500)
+        assert len(event.last_error) == 2000
+        event_id = event.event_id
+    with outbox.session.begin() as db:
+        outbox.repository(db).get(event_id).mark_published()
+    with outbox.session() as db:
+        final = outbox.repository(db).get(event_id)
+        assert final.status == "published" and final.attempts == 1
+        assert final.last_error is None and final.published_at is not None
+
+
+def test_qa400_dn_12_outbox_pending_order_uses_availability_and_ignores_terminal_states(expanded_outbox):
+    outbox = expanded_outbox
+    now = DateTimeService.utc_now()
+    with outbox.session.begin() as db:
+        first = outbox.register(db, "later")
+        first.available_at = now - timedelta(minutes=1)
+        earlier = outbox.register(db, "earlier")
+        earlier.available_at = now - timedelta(minutes=2)
+        outbox.register(db, "done").mark_published()
+        outbox.register(db, "failed").mark_failed("synthetic interruption")
+        expected = [earlier.event_id, first.event_id]
+    with outbox.session() as db:
+        pending = [event.event_id for event in outbox.repository(db).pending(limit=1000)
+                   if event.event_type.startswith(outbox.prefix)]
+    assert pending == expected
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected_code"),
+    [
+        pytest.param("wrong content", 409, id="qa1000-ar-01-signed-artifact-digest-mismatch"),
+        pytest.param("empty", 409, id="qa1000-ar-02-signed-artifact-empty"),
+        pytest.param("missing", 404, id="qa1000-ar-03-signed-artifact-not-found"),
+        pytest.param("unavailable", 503, id="qa1000-ar-04-signed-artifact-transport-unavailable"),
+        pytest.param("decryption", 409, id="qa1000-ar-05-signed-artifact-authentication-failure"),
+        pytest.param("wrong scope", 409, id="qa1000-ar-06-signed-artifact-outside-workspace"),
+        pytest.param("no digest", 409, id="qa1000-ar-07-signed-artifact-without-metadata-hash"),
+        pytest.param("healthy", None, id="qa1000-ar-08-signed-artifact-valid-reuses-object"),
+    ],
+)
+def test_qa1000_signature_recovery_checks_stored_pdf_before_consuming_quota(
+    extended_signing_round, monkeypatch, condition, expected_code,
+):
+    from core_api.modules.document.storage import DocumentDecryptionError
+
+    round_ = extended_signing_round
+    case = round_.case
+
+    def interrupted(*_args):
+        raise RuntimeError("synthetic finalization interruption")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(case.workflow, "_finalize_signature_operation", interrupted)
+        with pytest.raises(RuntimeError, match="synthetic finalization interruption"):
+            case.workflow.sign(round_.token, round_.first, True, round_.stamp)
+    operations, signatures, used = _extended_signature_rows(round_)
+    operation, = operations
+    assert operation.status == "artifact_ready"
+    assert signatures == [] and used == 0
+
+    if expected_code is not None:
+        original_get = case.storage.get
+
+        def read(key):
+            if key == operation.artifact_storage_key:
+                if condition == "missing":
+                    raise FileNotFoundError(key)
+                if condition == "unavailable":
+                    raise OSError("synthetic retryable storage failure")
+                if condition == "decryption":
+                    raise DocumentDecryptionError("synthetic encryption failure")
+                if condition in {"empty", "wrong content"}:
+                    return BytesIO(b"" if condition == "empty" else case.pdf)
+            return original_get(key)
+
+        if condition in {"wrong scope", "no digest"}:
+            with SessionLocal.begin() as db:
+                row = db.get(SignatureOperationEntity, operation.id)
+                if condition == "wrong scope":
+                    row.artifact_storage_key = (
+                        f"tenants/{case.foreign_id}/accounts/{uuid4()}/"
+                        f"documents/{round_.document.id}/signed-artifacts/{uuid4().hex}"
+                    )
+                else:
+                    row.artifact_sha256 = None
+        with monkeypatch.context() as changes:
+            changes.setattr(case.storage, "get", read)
+            with pytest.raises(WorkflowError) as rejected:
+                case.workflow.sign(round_.token, round_.first, True, round_.stamp)
+        assert rejected.value.status_code == expected_code
+        operations, signatures, used = _extended_signature_rows(round_)
+        assert operations[0].status == "artifact_ready"
+        assert signatures == [] and used == 0
+        if condition in {"wrong scope", "no digest"}:
+            with SessionLocal.begin() as db:
+                row = db.get(SignatureOperationEntity, operation.id)
+                row.artifact_storage_key = operation.artifact_storage_key
+                row.artifact_sha256 = operation.artifact_sha256
+
+    def duplicate_put(*_args, **_kwargs):
+        pytest.fail("A verified existing signature artifact does not require another write")
+
+    monkeypatch.setattr(case.storage, "put", duplicate_put)
+    assert case.workflow.sign(round_.token, round_.first, True, round_.stamp).status.value == "signed"
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert len(operations) == len(signatures) == used == 1
+    assert signatures[0].artifact_storage_key == operation.artifact_storage_key
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        pytest.param("add signer", id="qa1000-pm-01-auditor-cannot-add-signers"),
+        pytest.param("open", id="qa1000-pm-02-auditor-cannot-open-request"),
+        pytest.param("cancel request", id="qa1000-pm-03-auditor-cannot-cancel-request"),
+        pytest.param("create link", id="qa1000-pm-04-auditor-cannot-issue-link"),
+        pytest.param("invited member", id="qa1000-pm-05-invited-member-cannot-cancel-request"),
+        pytest.param("revoke link", id="qa1000-pm-06-auditor-cannot-revoke-signer"),
+        pytest.param("save stamps", id="qa1000-pm-07-auditor-cannot-save-stamps"),
+        pytest.param("change mode", id="qa1000-pm-08-auditor-cannot-change-signature-mode"),
+    ],
+)
+def test_qa1000_existing_request_management_requires_a_current_write_role(
+    storage_workspaces, monkeypatch, action,
+):
+    from core_api.modules.signature_request import database_workflow_service as workflow_module
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration
+
+    case = storage_workspaces
+    subject = case.member
+    owner = case.owner if action == "invited member" else subject
+    document = case.workflow.create_document(case.payload.model_copy(update={"created_by": owner}), case.pdf)
+    request = _qa_create_signature_request(case, document, actor=owner)
+    invited = subject if action == "invited member" else "other-signer@example.test"
+    signer = case.workflow.add_signer(request.id, SignerCreate(name="QA existing signer", email=invited), owner)
+    if action in {"create link", "revoke link"}:
+        case.workflow.open_request(request.id, owner)
+    before = case.workflow.get_request(request.id, owner)
+    outbound = []
+    monkeypatch.setattr(workflow_module, "send_signature_invitation", lambda **email: outbound.append(email))
+    if action != "invited member":
+        with SessionLocal.begin() as db:
+            _qa_membership(db, case.tenant_id, subject).role = "auditor"
+
+    actions = {
+        "add signer": lambda: case.workflow.add_signer(
+            request.id, SignerCreate(name="Second", email="second-signer@example.test"), subject,
+        ),
+        "open": lambda: case.workflow.open_request(request.id, subject),
+        "cancel request": lambda: case.workflow.cancel_request(request.id, subject),
+        "create link": lambda: case.workflow.create_signing_link(request.id, subject),
+        "invited member": lambda: case.workflow.cancel_request(request.id, subject),
+        "revoke link": lambda: case.workflow.revoke_signer_link(request.id, signer.id, subject),
+        "save stamps": lambda: case.workflow.save_stamp_configuration(
+            request.id, subject, StampConfiguration(
+                placements=[StampPosition(page=1, x=0.4, y=0.4, signer_id=signer.id)],
+                signer_signature_modes={signer.id: "serpro_timestamp"},
+            ),
+        ),
+        "change mode": lambda: case.workflow.update_signer_signature_mode(
+            request.id, signer.id, subject, SignatureMode.SERPRO_TIMESTAMP,
+        ),
+    }
+    assert case.workflow.get_request(request.id, subject).id == request.id
+    with pytest.raises(WorkflowError) as denied:
+        actions[action]()
+    assert denied.value.status_code == 403
+    assert outbound == []
+    with SessionLocal() as db:
+        stored = db.get(SignatureRequestEntity, request.id)
+        assert stored.status == before.status.value and stored.signing_token_hash is None
+        assert not stored.stamp_placements
+        retained = db.scalars(select(SignerEntity).filter_by(signature_request_id=request.id)).one()
+        assert retained.id == signer.id and retained.link_revoked_at is None
+        assert retained.signature_mode == SignatureMode.EVIDENCE.value
+    if action == "save stamps":
+        configuration = StampConfiguration(placements=[StampPosition(page=1, x=0.3, y=0.3, signer_id=signer.id)])
+        saved = case.workflow.save_stamp_configuration(request.id, case.owner, configuration)
+        assert saved == case.workflow.stamp_configuration(request.id, case.owner)
+        assert saved.placements == configuration.placements
+        assert saved.signer_signature_modes == {}
+    assert case.workflow.cancel_request(request.id, case.owner).status == RequestStatus.CANCELLED

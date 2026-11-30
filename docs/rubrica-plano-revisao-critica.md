@@ -2,6 +2,10 @@
 
 Esta revisão cobre Stripe, login, R2, upload e segurança do PostgreSQL com seus backups. Uma falha nesses fluxos pode causar cobrança indevida, perda de acesso, exposição de dados ou perda de documentos. Use junto do roteiro geral `rubrica-roteiro-testes-staging.md` da pasta compartilhada e da [referência de comandos de staging](staging-commands.md).
 
+## Resultado da bateria complementar
+
+A suíte passou com **1.000 testes**. São **873 no backend e 127 no frontend**. A rodada acrescentou 136 casos, dos quais 48 reproduziram falhas corrigidas e revalidadas. A revisão acumula 436 cenários com evidência local. Dos 475 catalogados, 17 não se aplicam e 22 dos aplicáveis mantêm pendência de homologação, correção ou decisão. [Relatório dos 1.000 testes](qa-1000.md) · [Rodada anterior](qa-300.md)
+
 ## Preparação
 
 - Confirme os commits que estão efetivamente rodando em staging. A revisão parte de `268ba08` no backend e `5f93e50` no frontend ou de commits posteriores que incluam essas correções. Registre os hashes e execute `make staging-smoke`.
@@ -9,6 +13,20 @@ Esta revisão cobre Stripe, login, R2, upload e segurança do PostgreSQL com seu
 - Confirme o modo de teste do Stripe, os preços de teste e o destino de webhook de staging. Confirme o bucket e o prefixo exclusivos de staging. Use contas, documentos e compras fictícios na bateria funcional.
 - Prepare um PDF simples, um PDF com duas páginas e nomes diferentes, um PDF válido próximo do limite e amostras inofensivas para as rejeições. Registre o SHA-256 dos arquivos válidos antes do envio.
 - Execute os testes de falha controlada em ambiente descartável ou por injeção local, com o provedor simulado. Faça os testes de integração real em staging. Reserve a cópia de produção para o ensaio isolado descrito nas seções 11 e 12 do roteiro geral.
+
+## Pendências para a homologação acompanhada
+
+Use esta lista para retomar cada área com o responsável pelo Rúbrica. As seções e os relatórios vinculados guardam os casos, as evidências locais e os resultados esperados. Registre a evidência de staging e as decisões tomadas durante a revisão.
+
+| Área | O que falta fechar |
+| --- | --- |
+| [ ] Stripe e cobrança | Validar o catálogo e o Checkout hospedado nas quatro moedas, compra, 3D Secure, recusa, abandono, reentrega válida, renovação, prorrata, mudanças de plano e cancelamento. Conferir estornos e contestações e decidir o efeito sobre acesso e histórico financeiro. Ensaiar conciliação de eventos posteriores a um backup. O alerta no Grafana continua opcional. [Casos ST-01 a ST-18](#1-stripe-e-cobranca) |
+| [ ] Login, cadastro e sessão | Registrar o bloqueio da borda em login e recuperação e conferir a proteção por destinatário, os proxies e as origens confiáveis. Validar e-mail real, MFA, recuperação, cookies HTTPS e a separação do Redis. Repetir renovação e troca de workspace com duas abas. Se houver migração de senhas antigas, revisar a política antes de executá-la. Completar a evidência de sanitização nos destinos efetivos de logs. [Pendências de Auth](auth-qa-critical.md#ameacas-residuais-e-aprovacao-humana) |
+| [ ] R2, criptografia e recuperação | Conferir acesso anônimo, escopo das credenciais por bucket, domínios, CORS, cache, lifecycle e TLS. Usar PDFs sintéticos para homologar upload, download, criptografia do original e do assinado, migração e recuperação do acervo. Decidir se a revogação interrompe um download já aberto e testar a interrupção no navegador. Conferir spans de rotas com links de assinatura. [Pendências do R2](r2-qa-critical.md#pendencias-para-decisao-e-homologacao) |
+| [ ] Upload e processamento de PDFs | Em navegador real, conferir nomes apresentados como texto, imagens incorporadas e memória da prévia. Validar o limite de 50 MiB no caminho implantado, timeout, concorrência, descarte de temporários e sanitização de logs e traces. Conferir os fluxos de upload, prévia e leitura por outra conta em staging. [Pendências de upload](upload-qa-critical.md#limites-da-evidencia-e-homologacao) |
+| [ ] PostgreSQL e backups | Conferir as roles efetivas de runtime, migrations e backup, a separação dos ambientes, o firewall, os listeners e o túnel. Validar logs, limites de lock e de execução e a revisão 0042 em cópia isolada. Restaurar um backup de prova e verificar grants, privacidade, retenção e proteção dos arquivos temporários e das roles exportadas. [Pendências do PostgreSQL](postgres-qa-critical.md#homologacao-e-decisoes-abertas) |
+| [ ] Reenvio com confirmação perdida | Tratar como uma única pendência de upload, R2 e PostgreSQL. Determinar como identificar uma repetição involuntária, impedir nova cobrança de franquia e reconciliar objetos sem referência sem remover documentos válidos. [UPL-36 e UPL-45](upload-qa-critical.md#resultados-por-cenario) · [R2-34](r2-qa-critical.md#evidencia-por-cenario) · [PG-28](postgres-qa-critical.md#resultados-por-cenario) |
+| [ ] Estado após a restauração | Definir e testar a reconciliação de contas, papéis e vínculos revogados depois do backup e de compras ou cancelamentos posteriores ao snapshot. Conferir o estado antes de reabrir o acesso. [PG-50](postgres-qa-critical.md#homologacao-e-decisoes-abertas) · [ST-09](#1-stripe-e-cobranca) |
 
 ## 1. Stripe e cobrança
 
@@ -92,7 +110,13 @@ A bateria detalhada chegou a **50 casos automatizados de Stripe**. A suíte comp
 
 A [revisão de Auth com os 50 cenários](auth-qa-critical.md) registra a evidência local, as correções e as pendências de homologação.
 
-**LOG-50 confirmado em staging.** Gateway e web registraram query e Referer nas duas rotas de conta. Os templates foram corrigidos. A homologação depende da atualização de staging e da repetição da coleta com `query=0 referer=0 trace=2` nos dois proxies. A evidência da regra efetiva da borda segue pendente. [Resultado do coletor](auth-qa-critical.md#resultado-do-coletor-no-servidor-de-staging)
+**LOG-50 corrigido e revalidado em staging.** A coleta após a atualização retornou HTTP 200 nas duas rotas e `query=0 referer=0 trace=2` no gateway e no web. A evidência da regra efetiva da borda segue pendente. [Resultado do coletor](auth-qa-critical.md#resultado-do-coletor-no-servidor-de-staging)
+
+**LOG-13 e LOG-39.** O operador confirmou a ativação da regra Cloudflare de limite por IP para autenticação. Ainda falta evidência da aplicação do limite. [Dependência do operador](auth-qa-critical.md#o-que-precisa-do-responsavel-pelo-rubrica)
+
+**LOG-14.** A leitura HTTP 200 em staging confirmou o mesmo IP na borda e no web. A revisão de alcance direto aos proxies segue pendente. [Prova do IP](auth-qa-critical.md#ip-no-caminho-da-borda-em-staging)
+
+**Login em staging.** A conta de teste entrou e abriu o painel com a regra Cloudflare ativa. [Evidência](auth-qa-critical.md#ip-no-caminho-da-borda-em-staging)
 
 | Caso | Ação e resultado esperado | Evidência |
 | --- | --- | --- |
@@ -105,7 +129,25 @@ A [revisão de Auth com os 50 cenários](auth-qa-critical.md) registra a evidên
 
 **Cobertura existente:** `test_registration_conflict.py`, `test_database_workflow.py`, `test_auth_session_security.py`, `test_mfa.py` e `test_login_turnstile.py`. O cadastro, a ativação em caixa local e o login passaram no navegador. Entrega externa de e-mail e MFA integrado em staging ainda exigem validação.
 
+**Retomada de Auth.** Ficam registradas a evidência do bloqueio da borda para login e recuperação (LOG-13 e LOG-39), a revisão do acesso direto aos proxies e de suas origens confiáveis (LOG-14), e a prova da renovação concorrente com duas abas em navegador real (LOG-52). [Registro de login](auth-qa-critical.md#retomada-apos-a-revisao-de-armazenamento)
+
 ## 3. R2, criptografia e recuperação
+
+### Resultado da revisão local do R2
+
+Dos **50 cenários**, 21 foram aprovados por evidência nova, 5 foram revalidados pela cobertura existente, 9 foram corrigidos e revalidados, 8 não se aplicam, 5 dependem de evidência externa, 1 depende de decisão humana e 1 segue com bug aberto. A rodada adicionou **28 regressões**. A suíte completa do backend passou com **627 testes** e Ruff passou. [Evidências e resultados](r2-qa-critical.md)
+
+A migração passou a usar escrita condicional e a conferir o objeto depois da atualização. O Core passou a conferir o escopo, o tamanho e a integridade das referências de documentos. A compensação preserva o arquivo quando o resultado do commit é incerto. O download trata falhas iniciais antes de enviar o PDF, o log mascara links de assinatura e a limpeza recusa prefixos que podem atingir o destino da migração.
+
+| Pendência | Evidência ainda necessária |
+| --- | --- |
+| R2-34 · Confirmação do PUT perdida | Definir idempotência do upload e reconciliação de objetos órfãos com as referências do banco. |
+| R2-17, R2-52 · Download em andamento | Decidir o efeito da revogação em uma transferência já aberta. Validar o download interrompido no navegador. Novas leituras após revogação foram negadas no teste local. |
+| R2-07, 08, 41, 45, 46, 49 · Configuração do provedor | Conferir privacidade, escopo por bucket, acesso público, CORS, cache e lifecycle. |
+| R2-50 · Restauração e migração | Homologar com original e PDF assinado sintéticos no R2 de staging e restaurar um backup de prova em destino isolado. |
+| R2-53 · Telemetria | Conferir a exportação de spans em rotas com links de assinatura. |
+
+As correções estão locais. Os números acima pertencem ao catálogo técnico de 50 cenários. A tabela abaixo é o roteiro de homologação. [Pendências detalhadas](r2-qa-critical.md#pendencias-para-decisao-e-homologacao)
 
 | Caso | Ação e resultado esperado | Evidência |
 | --- | --- | --- |
@@ -134,6 +176,22 @@ A [revisão de Auth com os 50 cenários](auth-qa-critical.md) registra a evidên
 
 **Cobertura existente:** `test_upload_security.py`, `test_database_workflow.py`, `test_signed_pdf_localization.py` e os cenários Playwright de PDF e carimbos. Upload, hash, assinatura e download passaram com serviços locais. Os limites e a apresentação dos erros pelo gateway remoto precisam de evidência de staging.
 
+
+### Resultado da revisão local de upload
+
+Dos **50 cenários de upload**, 19 tiveram evidência nova, 11 foram cobertos e revalidados, 12 foram corrigidos e revalidados, 3 não se aplicam, 2 estão bloqueados, 2 têm bug aberto e 1 depende de decisão humana. A suíte completa passou com **683 testes de backend**, a última bateria focada passou com **13 integrações de upload** e o frontend passou com **91 testes**. [Relatório de upload](upload-qa-critical.md)
+
+O Core recusa anotações ativas adicionais, conteúdo concatenado após o EOF, árvores de páginas inválidas e metadados de tamanho inconsistentes. A API mantém outras rotas responsivas durante o processamento, aborta corpos incompletos e retorna erro genérico quando o storage falha. O arquivo parcial da tentativa é removido e a franquia fica preservada.
+
+| Pendência | Evidência ainda necessária |
+| --- | --- |
+| UPL-36/45 · Reenvio involuntário | Perder a resposta depois do commit e reenviar criou dois documentos e consumiu duas unidades. Definir idempotência e reconciliação com R2-34 e PG-28. |
+| UPL-18/28 · Navegador | Validar a exibição literal de nomes e o limite para imagens incorporadas e memória total na prévia. |
+| UPL-25/30 · Limites implantados | O Nginx local confirmou 413, 408 e 429 com limites reduzidos. Conferir os limites efetivos de tamanho, duração e concorrência por cliente em staging. |
+| UPL-50 · Temporários e telemetria | O spool cifrado e a limpeza passaram localmente. Rever logs de erro, traces e temporários efetivos de staging. |
+
+[Passos de homologação](upload-qa-critical.md#limites-da-evidencia-e-homologacao)
+
 ## 5. PostgreSQL e backups de dados de clientes
 
 **Estado da revisão.** O Compose de staging e produção define o PostgreSQL sem publicação de porta e ligado à rede interna `rubrica_internal`. As APIs conectam diretamente a `postgres` pela rede Docker. Gateway e Cloudflare Tunnel servem o tráfego da aplicação. A configuração efetiva do host, do túnel e do R2 ainda precisa de validação.
@@ -150,6 +208,24 @@ A [revisão de Auth com os 50 cenários](auth-qa-critical.md) registra a evidên
 O comando `make backup-r2` envia o backup dos bancos para o repositório Restic no R2. Pelos scripts, `BACKUP_INCLUDE_DOCUMENTS=0`. O dump local é compactado e tem permissões restritas, mas pode ficar no disco após uma falha de upload ou de retenção. A restauração dos PDFs do bucket de documentos exige evidência separada em R2-05.
 
 **Bloqueia a release:** banco exposto externamente, leitura indevida entre ambientes, backup acessível sem autorização, dados restaurados em destino compartilhado ou falta de prova de recuperação dos dados de clientes.
+
+
+### Resultado da revisão local do PostgreSQL
+
+Dos **50 cenários**, 25 tiveram evidência nova, 11 foram cobertos e revalidados, 4 foram corrigidos e revalidados, 3 não se aplicam, 2 apontaram vulnerabilidades, 2 têm bugs abertos, 2 estão bloqueados por evidência externa e 1 depende de decisão humana. A bateria adicionou **19 regressões** e a suíte completa passou com **646 testes** em PostgreSQL 16 e Redis descartáveis. [Triagem e evidências](postgres-qa-critical.md)
+
+A revisão 0042 vincula a assinatura ou operação ao signatário da própria solicitação, vincula a rodada filha ao mesmo documento e exige tamanho positivo de PDF. As APIs sanitizam erros SQL e o Core rejeita valores de Stripe que não sejam inteiros em unidades monetárias mínimas.
+
+| Pendência | Evidência ainda necessária |
+| --- | --- |
+| PG-18/19 · Role padrão privilegiada | A réplica confirmou que os cinco serviços usam a role de bootstrap como superusuário na configuração padrão. Conferir a identidade efetivamente implantada e aprovar a separação entre runtime, migrations e backup. |
+| PG-21/22 · Isolamento implantado | Confirmar firewall, listeners, redes e origens do túnel. Conferir as políticas efetivas de acesso por ambiente. |
+| PG-23/30 · Operação | Conferir logs do próprio banco. O perfil padrão local tinha os timeouts de lock e de comando desativados. Definir e homologar os limites. |
+| PG-28 · Confirmação perdida | Mesma pendência de idempotência de upload e reconciliação de órfãos registrada em R2-34. |
+| PG-49/50 · Recuperação | O dump sintético de Auth e Core restaurou dados, isolamento e constraints. Um snapshot antigo também restaurou indicadores de conta e vínculo posteriormente revogados. Definir reconciliação das revogações e validar backup, grants e Restic implantados. |
+| PG-53 · Migração 0042 | Auditar incompatibilidades e estimar tempo de validação em cópia isolada antes de aplicar. |
+
+A configuração implantada, o acesso a produção e o backup real permanecem para homologação. [Pendências do PostgreSQL](postgres-qa-critical.md#homologacao-e-decisoes-abertas)
 
 ## Aprovação e registro de falhas
 

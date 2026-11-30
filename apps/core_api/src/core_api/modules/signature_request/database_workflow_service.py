@@ -9,8 +9,9 @@ from secrets import token_urlsafe
 from typing import Callable, Iterator
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from core_api.infrastructure.database.connection import SessionLocal
 from core_api.infrastructure.settings import settings
@@ -19,10 +20,12 @@ from core_api.modules.document.document_entity import DocumentEntity, DocumentVe
 from core_api.modules.document.document_schema import DocumentCreate, DocumentRead, DocumentStatus, DocumentVersionRead
 from core_api.modules.document.pdf_validation import validate_pdf_upload
 from core_api.modules.document.storage import (
+    DocumentDecryptionError,
     DocumentStorage,
     configured_document_storage,
     document_version_storage_scope,
     signed_artifact_storage_scope,
+    storage_key_matches_document,
 )
 from core_api.modules.signature_request.signature_request_entity import AuditEventEntity, SignatureEntity, SignatureOperationEntity, SignatureRequestEntity, SignerEntity
 from core_api.modules.signature_request.notification_client import send_signature_invitation
@@ -42,21 +45,63 @@ class DatabaseSignatureWorkflowService:
     def __init__(self, storage: DocumentStorage) -> None:
         self.storage = storage
 
+    @staticmethod
+    def _reference_key(storage_key: str, document: DocumentEntity) -> str:
+        if not storage_key_matches_document(storage_key, document.tenant_id, document.id):
+            logger.warning("document_storage_scope_mismatch")
+            raise WorkflowError("Stored document scope does not match its reference", 409)
+        return storage_key
+
+    def _discard_failed_upload(self, key: str | None, commit_started: bool) -> None:
+        if key is None:
+            return
+        if commit_started:
+            # The connection can fail after PostgreSQL has committed the reference.
+            logger.warning("document_storage_commit_outcome_unknown")
+            return
+        try:
+            self.storage.discard_uncommitted(key)
+        except Exception:
+            logger.warning("document_storage_cleanup_failed")
+
     def _verified_storage_stream(
         self,
         storage_key: str,
         expected_sha256: str,
         *,
+        expected_size: int | None = None,
         chunk_size: int = 256 * 1024,
     ) -> Iterator[bytes]:
-        """Stream authenticated bytes and verify the canonical plaintext digest."""
+        """Stream authenticated blocks and verify integrity before releasing the last block."""
         digest = sha256()
-        with self.storage.get(storage_key) as stream:
-            while chunk := stream.read(chunk_size):
-                digest.update(chunk)
-                yield chunk
-        if digest.hexdigest() != expected_sha256:
-            raise WorkflowError("Stored document integrity check failed", 409)
+        size = 0
+        try:
+            with self.storage.get(storage_key) as stream:
+                chunk = stream.read(chunk_size)
+                while chunk:
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if expected_size is not None and size > expected_size:
+                        raise WorkflowError("Stored document size does not match its reference", 409)
+                    following_chunk = stream.read(chunk_size)
+                    if not following_chunk:
+                        if expected_size is not None and size != expected_size:
+                            raise WorkflowError("Stored document size does not match its reference", 409)
+                        if digest.hexdigest() != expected_sha256:
+                            raise WorkflowError("Stored document integrity check failed", 409)
+                    yield chunk
+                    chunk = following_chunk
+                if size == 0:
+                    raise WorkflowError("Stored document is empty", 409)
+        except FileNotFoundError:
+            logger.warning("document_storage_object_missing")
+            raise WorkflowError("Stored document is unavailable", 404) from None
+        except DocumentDecryptionError:
+            logger.warning("document_storage_authentication_failed")
+            raise WorkflowError("Stored document integrity check failed", 409) from None
+        except (OSError, BotoCoreError, ClientError):
+            logger.warning("document_storage_read_failed")
+            raise WorkflowError("Document storage is temporarily unavailable", 503) from None
 
     def create_document(self, payload: DocumentCreate, content: bytes) -> DocumentRead:
         if not content:
@@ -78,6 +123,7 @@ class DatabaseSignatureWorkflowService:
             tenant_id = tenant.id
             account_storage_id = self._account_storage_id(member, payload.created_by)
         key: str | None = None
+        commit_started = False
         try:
             key, size = self.storage.put(
                 BytesIO(content),
@@ -110,10 +156,10 @@ class DatabaseSignatureWorkflowService:
                 db.flush()
                 self._audit(db, None, payload.created_by, "document.uploaded", "document", item.id, {"version": 1, "sha256": digest})
                 result = self._document_read(db, item)
+                commit_started = True
             return result
         except Exception:
-            if key:
-                self.storage.discard_uncommitted(key)
+            self._discard_failed_upload(key, commit_started)
             raise
 
     def add_version(self, document_id: str, *, filename: str, content_type: str, actor_id: str, content: bytes) -> DocumentRead:
@@ -122,8 +168,8 @@ class DatabaseSignatureWorkflowService:
         digest = sha256(content).hexdigest()
         with SessionLocal() as db:
             item = self._document(db, document_id)
-            member = tenant_service.require_role(
-                db, item.tenant_id, actor_id, {"admin", "member"}
+            member = self._require_document_access(
+                db, item, actor_id, write=True,
             )
             frozen = db.scalar(select(SignatureRequestEntity.id).where(SignatureRequestEntity.document_id == item.id, SignatureRequestEntity.status.in_([RequestStatus.OPEN.value, RequestStatus.COMPLETED.value])).limit(1))
             if frozen is not None:
@@ -133,6 +179,7 @@ class DatabaseSignatureWorkflowService:
             item_id = item.id
             account_storage_id = self._account_storage_id(member, actor_id)
         key: str | None = None
+        commit_started = False
         try:
             key, size = self.storage.put(
                 BytesIO(content), filename=filename, sha256=digest,
@@ -144,7 +191,7 @@ class DatabaseSignatureWorkflowService:
             )
             with SessionLocal.begin() as db:
                 item = self._document(db, document_id, lock=True)
-                tenant_service.require_role(db, item.tenant_id, actor_id, {"admin", "member"})
+                self._require_document_access(db, item, actor_id, write=True)
                 if item.version != expected_version:
                     raise WorkflowError("Document changed while the version was uploaded", 409)
                 frozen = db.scalar(select(SignatureRequestEntity.id).where(SignatureRequestEntity.document_id == item.id, SignatureRequestEntity.status.in_([RequestStatus.OPEN.value, RequestStatus.COMPLETED.value])).limit(1))
@@ -159,10 +206,10 @@ class DatabaseSignatureWorkflowService:
                 db.flush()
                 self._audit(db, None, actor_id, "document.version_created", "document", item.id, {"version": item.version, "sha256": digest})
                 result = self._document_read(db, item)
+                commit_started = True
             return result
         except Exception:
-            if key:
-                self.storage.discard_uncommitted(key)
+            self._discard_failed_upload(key, commit_started)
             raise
 
     @staticmethod
@@ -230,9 +277,11 @@ class DatabaseSignatureWorkflowService:
             if item is None:
                 raise WorkflowError("Document version not found", 404)
             metadata = self._version_read(item)
-            storage_key = item.storage_key
+            storage_key = self._reference_key(item.storage_key, document)
         with self.storage.get(storage_key) as stream:
             content = stream.read()
+        if len(content) != metadata.size_bytes:
+            raise WorkflowError("Stored document size does not match its reference", 409)
         if sha256(content).hexdigest() != metadata.sha256:
             raise WorkflowError("Stored document integrity check failed", 409)
         validate_pdf_upload(content, filename=metadata.original_filename, content_type="application/pdf")
@@ -257,8 +306,10 @@ class DatabaseSignatureWorkflowService:
             if item is None:
                 raise WorkflowError("Document version not found", 404)
             metadata = self._version_read(item)
-            storage_key = item.storage_key
-        return metadata, self._verified_storage_stream(storage_key, metadata.sha256)
+            storage_key = self._reference_key(item.storage_key, document)
+        return metadata, self._verified_storage_stream(
+            storage_key, metadata.sha256, expected_size=metadata.size_bytes
+        )
 
     def create_request(self, payload: SignatureRequestCreate) -> SignatureRequestRead:
         now = DateTimeService.utc_now()
@@ -266,7 +317,7 @@ class DatabaseSignatureWorkflowService:
             raise WorkflowError("Expiration must be in the future")
         with SessionLocal.begin() as db:
             document = self._document(db, payload.document_id)
-            tenant_service.require_role(db, document.tenant_id, payload.created_by, {"admin", "member"})
+            self._require_document_access(db, document, payload.created_by, write=True)
             tenant = db.get(TenantEntity, document.tenant_id)
             if tenant is None or tenant.deleted_at is not None:
                 raise WorkflowError("Tenant not found", 404)
@@ -294,7 +345,7 @@ class DatabaseSignatureWorkflowService:
         selected_ids = set(payload.pending_signer_ids)
         with SessionLocal() as db:
             parent = self._request(db, request_id)
-            self._require_request_access(db, parent, actor_id)
+            self._require_request_access(db, parent, actor_id, write=True)
             if parent.status != RequestStatus.OPEN.value or parent.expires_at > now:
                 raise WorkflowError("Only an expired signature request can be reopened", 409)
             existing_child = db.scalar(select(SignatureRequestEntity).where(SignatureRequestEntity.parent_request_id == parent.id, SignatureRequestEntity.deleted_at.is_(None)))
@@ -313,6 +364,8 @@ class DatabaseSignatureWorkflowService:
                 SignatureEntity.artifact_storage_key.is_not(None),
             ).order_by(SignatureEntity.signed_at.desc(), SignatureEntity.id.desc()).limit(1))
             base_key = latest_signature.artifact_storage_key if latest_signature else parent.base_artifact_storage_key
+            if base_key:
+                self._reference_key(base_key, db.get(DocumentEntity, parent.document_id))
             base_digest = latest_signature.artifact_sha256 if latest_signature else parent.base_artifact_sha256
             preserved_count = parent.preserved_signature_count + current_signature_count
             parent_snapshot = {
@@ -341,7 +394,7 @@ class DatabaseSignatureWorkflowService:
                     raise WorkflowError("Previous signed artifact integrity check failed", 409)
         with SessionLocal.begin() as db:
             parent = self._request(db, request_id, lock=True)
-            self._require_request_access(db, parent, actor_id)
+            self._require_request_access(db, parent, actor_id, write=True)
             existing_child = db.scalar(select(SignatureRequestEntity).where(SignatureRequestEntity.parent_request_id == parent.id, SignatureRequestEntity.deleted_at.is_(None)))
             if existing_child is not None:
                 return self._request_read(db, existing_child)
@@ -433,7 +486,7 @@ class DatabaseSignatureWorkflowService:
         token = token_urlsafe(32)
         with SessionLocal.begin() as db:
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Signers can only be added to a draft request", 409)
             email = payload.email.lower()
@@ -489,7 +542,7 @@ class DatabaseSignatureWorkflowService:
     def create_signing_link(self, request_id: str, actor_id: str) -> SigningLinkRead:
         with SessionLocal.begin() as db:
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status not in {RequestStatus.OPEN.value, RequestStatus.COMPLETED.value}:
                 raise WorkflowError("Only an open or completed request can receive a signing link", 409)
             if request.status == RequestStatus.OPEN.value and request.expires_at <= DateTimeService.utc_now():
@@ -548,7 +601,7 @@ class DatabaseSignatureWorkflowService:
         from core_api.modules.tenant.user_client import invite_signer_account
         with SessionLocal() as db:
             request = self._request(db, request_id)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Signer accounts can only be invited while the request is a draft", 409)
             signer = db.get(SignerEntity, signer_id)
@@ -565,7 +618,7 @@ class DatabaseSignatureWorkflowService:
     def update_signer_signature_mode(self, request_id: str, signer_id: str, actor_id: str, mode: SignatureMode) -> SignerRead:
         with SessionLocal.begin() as db:
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Signature mode is frozen after opening", 409)
             signer = self._signer(db, signer_id, request.id, lock=True)
@@ -607,7 +660,15 @@ class DatabaseSignatureWorkflowService:
                 placements=request.stamp_placements or [],
                 customization=default_customization,
                 signer_customizations=signer_customizations,
-                signer_signature_modes={item.id: item.signature_mode for item in db.scalars(select(SignerEntity).where(SignerEntity.signature_request_id == request.id)).all()},
+                signer_signature_modes={
+                    item.id: item.signature_mode
+                    for item in db.scalars(
+                        select(SignerEntity).where(
+                            SignerEntity.signature_request_id == request.id,
+                            SignerEntity.signature_mode != SignatureMode.EVIDENCE.value,
+                        )
+                    )
+                },
             )
 
     def save_stamp_configuration(
@@ -615,7 +676,7 @@ class DatabaseSignatureWorkflowService:
     ) -> StampConfiguration:
         with SessionLocal() as db:
             request = self._request(db, request_id)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Stamp configuration is frozen after opening", 409)
             document = self._document(db, str(request.document_id))
@@ -634,7 +695,7 @@ class DatabaseSignatureWorkflowService:
             page_count = 0
         with SessionLocal.begin() as db:
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Stamp configuration is frozen after opening", 409)
             signer_ids = set(db.scalars(select(SignerEntity.id).where(
@@ -683,7 +744,12 @@ class DatabaseSignatureWorkflowService:
             for signer in db.scalars(select(SignerEntity).where(SignerEntity.signature_request_id == request.id)).all():
                 signer.signature_mode = requested_modes[signer.id]
             self._audit(db, request.id, actor_id, "signature_request.stamp_configuration_saved", "signature_request", request.id, {"position_count": len(positions), "customized": payload.customization is not None})
-            return StampConfiguration(placements=positions, customization=payload.customization, signer_customizations=payload.signer_customizations, signer_signature_modes={item.id: item.signature_mode for item in db.scalars(select(SignerEntity).where(SignerEntity.signature_request_id == request.id)).all()})
+            return StampConfiguration(
+                placements=positions,
+                customization=payload.customization,
+                signer_customizations=payload.signer_customizations,
+                signer_signature_modes=payload.signer_signature_modes,
+            )
 
     def tenant_stamp_customization(
         self, tenant_id: UUID, actor_id: str
@@ -719,7 +785,7 @@ class DatabaseSignatureWorkflowService:
     def revoke_signer_link(self, request_id: str, signer_id: str, actor_id: str) -> SignerRead:
         with SessionLocal.begin() as db:
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             signer = self._signer(db, signer_id, request.id, lock=True)
             if signer.status == SignerStatus.SIGNED.value:
                 raise WorkflowError("A completed signature link cannot be revoked", 409)
@@ -732,8 +798,11 @@ class DatabaseSignatureWorkflowService:
     def open_request(self, request_id: str, actor_id: str, signature_mode: SignatureMode = SignatureMode.EVIDENCE) -> SignatureRequestRead:
         with SessionLocal() as db:
             snapshot = self._request(db, request_id)
-            self._require_request_access(db, snapshot, actor_id)
+            self._require_request_access(db, snapshot, actor_id, write=True)
+            document_id = snapshot.document_id
             base_key = snapshot.base_artifact_storage_key
+            if base_key:
+                self._reference_key(base_key, db.get(DocumentEntity, snapshot.document_id))
             base_digest = snapshot.base_artifact_sha256
         if bool(base_key) != bool(base_digest):
             raise WorkflowError("Signature round base artifact is incomplete", 409)
@@ -742,16 +811,21 @@ class DatabaseSignatureWorkflowService:
                 if sha256(stream.read()).hexdigest() != base_digest:
                     raise WorkflowError("Signature round base artifact integrity check failed", 409)
         with SessionLocal.begin() as db:
+            # Match the lock order used when deleting a document and its requests.
+            document = self._document(db, document_id, lock=True)
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Only a draft request can be opened", 409)
-            if request.base_artifact_storage_key != base_key or request.base_artifact_sha256 != base_digest:
+            if (
+                request.document_id != document.id
+                or request.base_artifact_storage_key != base_key
+                or request.base_artifact_sha256 != base_digest
+            ):
                 raise WorkflowError("Signature round base artifact changed", 409)
             signers = db.scalars(select(SignerEntity).where(SignerEntity.signature_request_id == request.id)).all()
             if not signers:
                 raise WorkflowError("At least one signer is required", 409)
-            document = self._document(db, str(request.document_id))
             unavailable_modes = sorted(
                 {
                     signer.signature_mode
@@ -795,7 +869,7 @@ class DatabaseSignatureWorkflowService:
     def cancel_request(self, request_id: str, actor_id: str) -> SignatureRequestRead:
         with SessionLocal.begin() as db:
             request = self._request(db, request_id, lock=True)
-            self._require_request_access(db, request, actor_id)
+            self._require_request_access(db, request, actor_id, write=True)
             if request.status not in {RequestStatus.DRAFT.value, RequestStatus.OPEN.value}:
                 raise WorkflowError("Request cannot be cancelled", 409)
             request.status = RequestStatus.CANCELLED.value
@@ -844,7 +918,10 @@ class DatabaseSignatureWorkflowService:
             if version is None:
                 raise WorkflowError("Document version not found", 404)
             metadata = self._version_read(version)
-            storage_key = request.base_artifact_storage_key or version.storage_key
+            storage_key = self._reference_key(
+                request.base_artifact_storage_key or version.storage_key,
+                db.get(DocumentEntity, request.document_id),
+            )
             expected_sha256 = request.base_artifact_sha256 or version.sha256
             if request.base_artifact_sha256:
                 metadata = metadata.model_copy(update={"sha256": request.base_artifact_sha256})
@@ -886,11 +963,17 @@ class DatabaseSignatureWorkflowService:
             if version is None:
                 raise WorkflowError("Document version not found", 404)
             metadata = self._version_read(version)
-            storage_key = request.base_artifact_storage_key or version.storage_key
+            storage_key = self._reference_key(
+                request.base_artifact_storage_key or version.storage_key,
+                db.get(DocumentEntity, request.document_id),
+            )
             expected_sha256 = request.base_artifact_sha256 or version.sha256
             if request.base_artifact_sha256:
                 metadata = metadata.model_copy(update={"sha256": expected_sha256})
-        return metadata, self._verified_storage_stream(storage_key, expected_sha256)
+            expected_size = None if request.base_artifact_storage_key else metadata.size_bytes
+        return metadata, self._verified_storage_stream(
+            storage_key, expected_sha256, expected_size=expected_size
+        )
 
     def view(self, token: str, auth_user_id: str) -> SignerRead:
         with SessionLocal.begin() as db:
@@ -937,6 +1020,10 @@ class DatabaseSignatureWorkflowService:
             return prepared
         operation_id = prepared["operation_id"]
         if prepared["artifact_ready"]:
+            for _chunk in self._verified_storage_stream(
+                prepared["artifact_key"], prepared["artifact_sha256"],
+            ):
+                pass
             return self._finalize_signature_operation(operation_id, auth_user_id)
 
         artifact_key: str | None = None
@@ -996,9 +1083,22 @@ class DatabaseSignatureWorkflowService:
                 },
             )
             if artifact_key and not artifact_recorded:
-                self.storage.discard_uncommitted(artifact_key)
+                self._discard_unrecorded_signature_artifact(operation_id, artifact_key)
             self._fail_signature_operation(operation_id, exc)
             raise
+
+    def _discard_unrecorded_signature_artifact(self, operation_id: UUID, artifact_key: str) -> None:
+        try:
+            with SessionLocal() as db:
+                recorded_key = db.scalar(
+                    select(SignatureOperationEntity.artifact_storage_key)
+                    .where(SignatureOperationEntity.id == operation_id)
+                )
+        except SQLAlchemyError:
+            self._discard_failed_upload(artifact_key, commit_started=True)
+            return
+        if recorded_key != artifact_key:
+            self._discard_failed_upload(artifact_key, commit_started=False)
 
     def _prepare_signature_operation(
         self,
@@ -1040,7 +1140,15 @@ class DatabaseSignatureWorkflowService:
             if operation is not None and operation.status == "completed":
                 return self._signer_read(signer)
             if operation is not None and operation.status == "artifact_ready":
-                return {"operation_id": operation.id, "artifact_ready": True}
+                if not operation.artifact_storage_key or not operation.artifact_sha256:
+                    raise WorkflowError("Signature operation artifact is not ready", 409)
+                document = self._document(db, request.document_id)
+                return {
+                    "operation_id": operation.id,
+                    "artifact_ready": True,
+                    "artifact_key": self._reference_key(operation.artifact_storage_key, document),
+                    "artifact_sha256": operation.artifact_sha256,
+                }
             if (
                 operation is not None
                 and operation.status == "processing"
@@ -1054,10 +1162,12 @@ class DatabaseSignatureWorkflowService:
                 )
             other_operation = db.scalar(
                 select(SignatureOperationEntity.id)
+                .join(SignerEntity, SignerEntity.id == SignatureOperationEntity.signer_id)
                 .where(
                     SignatureOperationEntity.signature_request_id == request.id,
                     SignatureOperationEntity.signer_id != signer.id,
                     SignatureOperationEntity.status.in_(["processing", "artifact_ready"]),
+                    SignerEntity.link_revoked_at.is_(None),
                 )
                 .limit(1)
             )
@@ -1096,6 +1206,7 @@ class DatabaseSignatureWorkflowService:
             document = db.get(DocumentEntity, request.document_id)
             if document is None or document.deleted_at is not None:
                 raise WorkflowError("Document not found", 404)
+            self._reference_key(input_storage_key, document)
             tenant = db.get(TenantEntity, document.tenant_id)
             configured_positions = [
                 StampPosition(**item)
@@ -1380,7 +1491,8 @@ class DatabaseSignatureWorkflowService:
             signature = db.scalar(select(SignatureEntity).where(SignatureEntity.signature_request_id == request.id, SignatureEntity.artifact_storage_key.is_not(None)).order_by(SignatureEntity.signed_at.desc(), SignatureEntity.id.desc()).limit(1))
             if signature is None or not signature.artifact_storage_key or not signature.artifact_sha256:
                 raise WorkflowError("Signed document is not available", 404)
-            key, digest = signature.artifact_storage_key, signature.artifact_sha256
+            key = self._reference_key(signature.artifact_storage_key, db.get(DocumentEntity, request.document_id))
+            digest = signature.artifact_sha256
         with self.storage.get(key) as stream:
             content = stream.read()
         if sha256(content).hexdigest() != digest:
@@ -1407,7 +1519,8 @@ class DatabaseSignatureWorkflowService:
             )
             if signature is None or not signature.artifact_storage_key or not signature.artifact_sha256:
                 raise WorkflowError("Signed document is not available", 404)
-            key, digest = signature.artifact_storage_key, signature.artifact_sha256
+            key = self._reference_key(signature.artifact_storage_key, db.get(DocumentEntity, request.document_id))
+            digest = signature.artifact_sha256
         return (
             f"rubrica-request-{request_id}-signed.pdf",
             digest,
@@ -1657,11 +1770,15 @@ class DatabaseSignatureWorkflowService:
         return signatures
 
     @staticmethod
-    def _require_request_access(db, request: SignatureRequestEntity, actor_id: str, *, allow_export: bool = False) -> None:
+    def _require_request_access(
+        db, request: SignatureRequestEntity, actor_id: str, *, allow_export: bool = False, write: bool = False,
+    ) -> None:
         document = db.get(DocumentEntity, request.document_id)
         if document is None:
             raise WorkflowError("Document not found", 404)
-        DatabaseSignatureWorkflowService._require_document_access(db, document, actor_id, request=request, allow_export=allow_export)
+        DatabaseSignatureWorkflowService._require_document_access(
+            db, document, actor_id, request=request, allow_export=allow_export, write=write,
+        )
 
     @staticmethod
     def _require_workspace_signing_permission(db, request, signer, actor_id: str) -> None:
@@ -1708,10 +1825,16 @@ class DatabaseSignatureWorkflowService:
         )
 
     @staticmethod
-    def _require_document_access(db, document: DocumentEntity, actor_id: str, *, request: SignatureRequestEntity | None = None, allow_export: bool = False) -> None:
-        member = tenant_service.require_role(db, document.tenant_id, actor_id, allow_export=allow_export)
+    def _require_document_access(
+        db, document: DocumentEntity, actor_id: str, *,
+        request: SignatureRequestEntity | None = None,
+        allow_export: bool = False,
+        write: bool = False,
+    ) -> TenantMemberEntity:
+        roles = {"admin", "member"} if write else None
+        member = tenant_service.require_role(db, document.tenant_id, actor_id, roles, allow_export=allow_export)
         if member.role == "admin":
-            return
+            return member
         normalized_actor = actor_id.lower()
         signer_query = select(SignerEntity.id).join(SignatureRequestEntity, SignatureRequestEntity.id == SignerEntity.signature_request_id).where(
             SignatureRequestEntity.document_id == document.id,
@@ -1724,11 +1847,11 @@ class DatabaseSignatureWorkflowService:
                 member.own_files_since is None
                 or DateTimeService.to_utc(document.created_at) >= DateTimeService.to_utc(member.own_files_since)
             ):
-                return
-            if db.scalar(signer_query.where(
+                return member
+            if not write and db.scalar(signer_query.where(
                 SignatureRequestEntity.id == request.id, SignerEntity.link_revoked_at.is_(None)
             ).limit(1)) is not None:
-                return
+                return member
         else:
             allowed = db.scalar(
                 select(DocumentEntity.id)
@@ -1744,7 +1867,7 @@ class DatabaseSignatureWorkflowService:
                 )
             )
             if allowed is not None:
-                return
+                return member
         raise WorkflowError("Document access is not allowed", 403)
 
     def _request_read(self, db, item: SignatureRequestEntity) -> SignatureRequestRead:

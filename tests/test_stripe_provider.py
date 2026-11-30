@@ -598,3 +598,106 @@ def test_checkout_reconciliation_leaves_every_session_intact_when_payment_is_in_
     monkeypatch.setattr(stripe.checkout.Session, "expire", unexpected_expiration)
     with pytest.raises(CheckoutConflictError, match="payment is already in progress"):
         StripeBillingProvider._reconcile_checkout("cus_test", "tenant", "price_brl")
+
+
+@pytest.fixture
+def qa_stripe_provider(monkeypatch):
+    monkeypatch.setattr("core_api.modules.billing.providers.stripe_provider.settings.STRIPE_SECRET_KEY", "sk_test_synthetic")
+    return StripeBillingProvider()
+
+
+@pytest.fixture
+def qa_checkout_options():
+    return {
+        "customer_id": "cus_fixture",
+        "tenant_id": "synthetic_workspace",
+        "price_id": "price_fixture_brl",
+        "product_code": "rubrica_base",
+        "success_url": "https://rubrica.test/success",
+        "cancel_url": "https://rubrica.test/cancel",
+    }
+
+
+def test_qa_st_10_expired_checkout_advances_idempotency_generation(monkeypatch, qa_stripe_provider, qa_checkout_options):
+    from core_api.modules.billing.providers.stripe_provider import stripe
+
+    previous = []
+    keys = []
+    monkeypatch.setattr(stripe.checkout.Session, "list", lambda **_params: SimpleNamespace(auto_paging_iter=lambda: iter(previous)))
+
+    def remember(**options):
+        keys.append(options["idempotency_key"])
+        return SimpleNamespace(url="https://stripe.test/fixture")
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", remember)
+    qa_stripe_provider.create_checkout_session(**qa_checkout_options)
+    previous.append(stripe.StripeObject.construct_from({
+        "id": "cs_expired_fixture", "client_reference_id": qa_checkout_options["tenant_id"],
+        "mode": "subscription", "status": "expired",
+    }, None))
+    qa_stripe_provider.create_checkout_session(**qa_checkout_options)
+    qa_stripe_provider.create_checkout_session(**qa_checkout_options)
+    first, second, retry = keys
+    assert first != second and second == retry
+
+
+def test_qa_st_11_sdk_card_decline_has_only_the_public_conflict_message(monkeypatch, qa_stripe_provider, qa_checkout_options):
+    from core_api.modules.billing.providers.stripe_provider import stripe
+
+    def decline(**_params):
+        raise stripe.CardError("private synthetic provider detail", "payment_method", "card_declined")
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", decline)
+    with pytest.raises(CheckoutConflictError) as rejected:
+        qa_stripe_provider.create_checkout_session(**qa_checkout_options)
+    assert str(rejected.value) == "The payment method was declined"
+
+
+def test_qa_st_12_checkout_without_url_is_a_provider_failure(monkeypatch, qa_stripe_provider, qa_checkout_options):
+    from core_api.modules.billing.providers.stripe_provider import stripe
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", lambda **_params: SimpleNamespace(url=None))
+    with pytest.raises(BillingProviderError, match="did not return a checkout URL"):
+        qa_stripe_provider.create_checkout_session(**qa_checkout_options)
+
+
+def test_qa_st_13_portal_home_uses_configured_portal_without_change_flow(monkeypatch, qa_stripe_provider):
+    from core_api.modules.billing.providers.stripe_provider import settings, stripe
+
+    monkeypatch.setattr(settings, "STRIPE_PORTAL_CONFIGURATION_ID", "bpc_synthetic")
+    requests = []
+    monkeypatch.setattr(
+        stripe.billing_portal.Session, "create",
+        lambda **request: requests.append(request) or SimpleNamespace(url="https://stripe.test/portal"),
+    )
+    opened = qa_stripe_provider.create_portal_session(
+        customer_id="cus_fixture", return_url="https://rubrica.test/workspace/plan",
+    )
+    assert opened.url == "https://stripe.test/portal"
+    assert requests == [{
+        "customer": "cus_fixture", "return_url": "https://rubrica.test/workspace/plan",
+        "configuration": "bpc_synthetic",
+    }]
+
+
+def test_qa_st_18_customer_idempotency_is_stable_and_workspace_scoped(monkeypatch):
+    from core_api.modules.billing.providers import stripe_provider as adapter
+
+    monkeypatch.setattr(adapter.settings, "STRIPE_SECRET_KEY", "sk_test_synthetic")
+    calls = []
+
+    def create(**parameters):
+        calls.append(parameters)
+        return SimpleNamespace(id=f"cus_{parameters['metadata']['tenant_id']}")
+
+    monkeypatch.setattr(adapter.stripe.Customer, "create", create)
+    provider = StripeBillingProvider()
+    customers = [
+        provider.create_customer(email="same@example.test", name="QA", metadata={"tenant_id": workspace})
+        for workspace in ("one", "two", "one")
+    ]
+
+    assert [customer.id for customer in customers] == ["cus_one", "cus_two", "cus_one"]
+    assert calls[0]["idempotency_key"] == calls[2]["idempotency_key"]
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+    assert {call["email"] for call in calls} == {"same@example.test"}

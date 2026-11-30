@@ -9,7 +9,8 @@ from uuid import uuid4
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 import orjson
 
 
@@ -93,6 +94,16 @@ def apply_request_logging(app: FastAPI, *, service_name: str, environment: str =
         logger.addHandler(handler)
         logger.propagate = False
 
+    @app.exception_handler(SQLAlchemyError)
+    async def database_error_handler(request: Request, error: SQLAlchemyError) -> JSONResponse:
+        sqlstate = getattr(error.orig, "sqlstate", None) if isinstance(error, DBAPIError) else None
+        logger.error(
+            "database_operation_failed request_id=%s sqlstate=%s",
+            getattr(request.state, "request_id", None),
+            sqlstate or "-",
+        )
+        return JSONResponse({"detail": "Database operation failed"}, status_code=500)
+
     @app.middleware("http")
     async def request_logging(request: Request, call_next):
         started_at = perf_counter()
@@ -101,6 +112,9 @@ def apply_request_logging(app: FastAPI, *, service_name: str, environment: str =
         response.headers["x-process-time-ms"] = f"{duration_ms:.2f}"
         response.headers["x-service-name"] = service_name
         response.headers["x-environment"] = environment
+        path = request.url.path
+        if path == "/signing" or path.startswith("/signing/"):
+            path = "/signing/[redacted]"
         logger.info(
             orjson.dumps(
                 {
@@ -109,7 +123,7 @@ def apply_request_logging(app: FastAPI, *, service_name: str, environment: str =
                     "environment": environment,
                     "request_id": getattr(request.state, "request_id", None),
                     "method": request.method,
-                    "path": request.url.path,
+                    "path": path,
                     "status": response.status_code,
                     "duration_ms": duration_ms,
                 }

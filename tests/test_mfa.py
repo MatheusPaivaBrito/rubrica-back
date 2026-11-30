@@ -20,7 +20,7 @@ def test_microsoft_authenticator_compatible_totp_is_accepted() -> None:
     secret = pyotp.random_base32()
     code = pyotp.TOTP(secret).now()
 
-    assert MfaService._verify_totp(secret, code)
+    assert MfaService._matching_totp_step(secret, code) is not None
 
 
 def test_same_totp_step_cannot_be_reused() -> None:

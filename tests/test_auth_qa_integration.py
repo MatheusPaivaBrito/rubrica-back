@@ -3,20 +3,23 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from http.cookies import SimpleCookie
+from queue import Queue
 from statistics import median
-from threading import Barrier, Event
-from time import perf_counter
+from threading import Barrier, Event, local
+from time import monotonic, perf_counter, sleep
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from uuid import uuid4
 
+import pyotp
 import pytest
 from fastapi.testclient import TestClient
 from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.exc import OperationalError
 
 from auth_api.infrastructure.database.connection import SessionLocal, engine
@@ -24,10 +27,14 @@ from auth_api.infrastructure.settings import settings
 from auth_api.main import app
 from auth_api.modules.access_control.access_control_entity import UserRoleEntity
 from auth_api.modules.accounts import account_service as accounts
+from auth_api.modules.mfa.mfa_crypto import encrypt_secret
+from auth_api.modules.mfa.mfa_service import MfaError, mfa_service
 from auth_api.modules.sessions import session_service as sessions
 from auth_api.modules.sessions.session_schema import LoginRequest
 from auth_api.modules.users.passwords import hash_password
-from auth_api.modules.users.user_entity import AccountTokenEntity, UserEntity
+from auth_api.modules.users.user_entity import (
+    AccountTokenEntity, MfaRecoveryCodeEntity, MfaSecurityEventEntity, UserEntity,
+)
 from core_api.infrastructure import auth_context
 from core_api.infrastructure.database.connection import SessionLocal as CoreSession
 from core_api.main import app as core_app
@@ -628,3 +635,347 @@ def test_parallel_workspace_writes_keep_destinations_separate(workspace_qa, qa):
     with CoreSession() as db:
         assert db.get(TenantEntity, first.id).default_locale == "pt-BR"
         assert db.get(TenantEntity, second.id).default_locale == "ja-JP"
+
+
+@pytest.fixture
+def qa_mfa_clock(monkeypatch):
+    clock = SimpleNamespace(now=datetime(2026, 11, 30, 14, 0, 15, tzinfo=UTC))
+    monkeypatch.setattr(DateTimeService, "utc_now", staticmethod(lambda: clock.now))
+    return clock
+
+
+def _qa_enroll_mfa(user, recovery_codes=()):
+    secret = "JBSWY3DPEHPK3PXP"
+    with SessionLocal.begin() as db:
+        row = db.get(UserEntity, user.id)
+        row.mfa_enabled = True
+        row.mfa_secret_ciphertext = encrypt_secret(secret)
+        db.add_all(
+            MfaRecoveryCodeEntity(user_id=user.id, code_hash=hash_password(code))
+            for code in recovery_codes
+        )
+    return pyotp.TOTP(secret)
+
+
+def test_qa_log_01_password_alone_only_grants_mfa_challenge(qa, qa_mfa_clock, monkeypatch):
+    totp = _qa_enroll_mfa(qa.users[0])
+    monkeypatch.setattr(settings, "AUTH_MFA_REQUIRED", True)
+    start = login(qa)
+    assert start.status_code == 200
+    assert not start.headers.get_list("set-cookie")
+    challenge = start.json()
+    assert "access_token" not in challenge
+    assert not list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))
+    response = qa.http.post("/auth/mfa/challenge", json={
+        "mfa_ticket": challenge["mfa_ticket"], "code": totp.at(qa_mfa_clock.now),
+    })
+    assert response.status_code == 200
+    assert qa.service.current_session(response.json()["access_token"]).subject == qa.users[0].email
+    assert len(list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))) == 1
+
+
+def test_qa_log_02_expired_challenge_does_not_allocate_orphan_counter(qa):
+    expired = qa.service._create_mfa_challenge(qa.users[0]).mfa_ticket
+    active = qa.service._create_mfa_challenge(qa.users[1]).mfa_ticket
+    qa.redis.pexpireat(qa.service._token_key("mfa", expired), 1)
+
+    assert qa.service.complete_mfa_challenge(expired, "123456") is None
+    assert not qa.redis.exists(qa.service._token_key("mfa-attempts", expired))
+    assert qa.redis.get(qa.service._token_key("mfa", active)) == str(qa.users[1].id)
+    assert not list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))
+
+
+def test_qa_log_03_fifth_wrong_code_retires_the_challenge(qa, qa_mfa_clock):
+    user = qa.users[0]
+    totp = _qa_enroll_mfa(user)
+    ticket = qa.service._create_mfa_challenge(user).mfa_ticket
+    valid = totp.at(qa_mfa_clock.now)
+    for _ in range(5):
+        assert qa.service.complete_mfa_challenge(ticket, "INVALID") is None
+    assert qa.service.complete_mfa_challenge(ticket, valid) is None
+    assert not list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))
+    fresh = qa.service._create_mfa_challenge(user).mfa_ticket
+    assert qa.service.complete_mfa_challenge(fresh, valid) is not None
+
+
+def test_qa_log_04_two_recovery_codes_cannot_complete_one_challenge_twice(qa, monkeypatch):
+    user = qa.users[0]
+    codes = ("A1B2C3D4E5", "F5E4D3C2B1")
+    _qa_enroll_mfa(user, codes)
+    ticket = qa.service._create_mfa_challenge(user).mfa_ticket
+    challenge_key = qa.service._token_key("mfa", ticket)
+    get = qa.redis.get
+    entered = local()
+    together = Barrier(2, timeout=5)
+
+    def read(key):
+        value = get(key)
+        if key == challenge_key and not getattr(entered, "seen", False):
+            entered.seen = True
+            together.wait()
+        return value
+
+    monkeypatch.setattr(qa.redis, "get", read)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(qa.service.complete_mfa_challenge, ticket, code) for code in codes]
+        winners = [result.result(timeout=10) for result in pending]
+    assert sum(winner is not None for winner in winners) == 1
+    assert len(list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))) == 1
+    with SessionLocal() as db:
+        records = list(db.scalars(select(MfaRecoveryCodeEntity).filter_by(user_id=user.id)))
+        assert sum(record.consumed_at is not None for record in records) == 1
+
+
+def test_qa_log_05_session_is_not_issued_when_mfa_transaction_rolls_back(qa):
+    user = qa.users[0]
+    code = "A1B2C3D4E5"
+    _qa_enroll_mfa(user, (code,))
+    ticket = qa.service._create_mfa_challenge(user).mfa_ticket
+
+    def reject_commit(db):
+        if any(isinstance(item, MfaSecurityEventEntity) and item.action == "mfa.challenge_succeeded"
+               for item in db.new):
+            raise RuntimeError("synthetic MFA commit failure")
+
+    event.listen(SessionLocal.class_, "before_commit", reject_commit)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic MFA commit failure"):
+            qa.service.complete_mfa_challenge(ticket, code)
+    finally:
+        event.remove(SessionLocal.class_, "before_commit", reject_commit)
+
+    assert not list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))
+    with SessionLocal() as db:
+        recovery = db.scalar(select(MfaRecoveryCodeEntity).filter_by(user_id=user.id))
+        assert recovery.consumed_at is None
+    fresh = qa.service._create_mfa_challenge(user).mfa_ticket
+    assert qa.service.complete_mfa_challenge(fresh, code) is not None
+
+
+def test_qa_log_06_future_window_code_cannot_be_reused_after_clock_advances(qa, qa_mfa_clock):
+    user = qa.users[0]
+    totp = _qa_enroll_mfa(user)
+    future = qa_mfa_clock.now + timedelta(seconds=30)
+    code = totp.at(future)
+    with SessionLocal.begin() as db:
+        assert mfa_service.verify_user_code(db, db.get(UserEntity, user.id), code)
+    qa_mfa_clock.now = future
+    with SessionLocal.begin() as db:
+        row = db.get(UserEntity, user.id)
+        assert not mfa_service.verify_user_code(db, row, code)
+        assert row.mfa_last_used_step == totp.timecode(future)
+
+
+def test_qa_log_07_previous_window_code_does_not_consume_current_step(qa, qa_mfa_clock):
+    user = qa.users[0]
+    totp = _qa_enroll_mfa(user)
+    previous = qa_mfa_clock.now - timedelta(seconds=30)
+    with SessionLocal.begin() as db:
+        assert mfa_service.verify_user_code(db, db.get(UserEntity, user.id), totp.at(previous))
+    with SessionLocal.begin() as db:
+        row = db.get(UserEntity, user.id)
+        assert row.mfa_last_used_step == totp.timecode(previous)
+        assert mfa_service.verify_user_code(db, row, totp.at(qa_mfa_clock.now))
+
+
+def test_qa_log_08_mfa_limit_repairs_missing_ttl(qa):
+    subject = qa.users[0].email
+
+    key = f"{qa.prefix}:mfa-rate:setup:{sha256(subject.encode()).hexdigest()}"
+    qa.redis.set(key, "5")
+    assert not qa.service.allow_mfa_operation(subject, "setup", limit=5, ttl_seconds=30)
+    assert qa.redis.get(key) == "6"
+    assert 0 < qa.redis.ttl(key) <= 30
+
+
+def test_qa_log_09_mfa_limits_are_scoped_by_action_and_user(qa):
+    first, second = (user.email for user in qa.users)
+    assert qa.service.allow_mfa_operation(first, "setup", limit=1)
+    assert not qa.service.allow_mfa_operation(first.upper(), "setup", limit=1)
+    assert qa.service.allow_mfa_operation(first, "confirm", limit=1)
+    assert qa.service.allow_mfa_operation(second, "setup", limit=1)
+
+
+def test_qa_log_10_wrong_enrollment_code_preserves_pending_secret(qa):
+    user = qa.users[0]
+    mfa_service.setup(user.email)
+    with SessionLocal() as db:
+        pending = db.get(UserEntity, user.id).mfa_pending_secret_ciphertext
+    with pytest.raises(MfaError, match="invalid"):
+        mfa_service.confirm(user.email, "INVALID")
+    with SessionLocal() as db:
+        row = db.get(UserEntity, user.id)
+        assert pending and row.mfa_pending_secret_ciphertext == pending
+        assert not row.mfa_enabled and row.mfa_secret_ciphertext is None
+        assert db.scalar(select(MfaRecoveryCodeEntity.id).filter_by(user_id=user.id)) is None
+
+
+def test_qa_log_11_recovery_regeneration_replaces_all_previous_codes(qa, qa_mfa_clock):
+    user = qa.users[0]
+    old_code = "A1B2C3D4E5"
+    totp = _qa_enroll_mfa(user, (old_code,))
+    new_codes = mfa_service.regenerate_recovery_codes(user.email, PASSWORD, totp.at(qa_mfa_clock.now))
+    assert len(new_codes) == len(set(new_codes)) == 8
+    with SessionLocal.begin() as db:
+        row = db.get(UserEntity, user.id)
+        assert not mfa_service.verify_user_code(db, row, old_code)
+        assert mfa_service.verify_user_code(db, row, new_codes[0])
+    assert mfa_service.status(user.email)[-1] == 7
+
+
+def test_qa_log_12_logout_all_preserves_other_users_sessions(qa):
+    user, other = qa.users
+    first, second = (qa.service._create_session(user) for _ in range(2))
+    unaffected = qa.service._create_session(other)
+    assert qa.http.post("/auth/logout-all", headers=bearer(first.access_token)).status_code == 200
+    for session in (first, second):
+        assert qa.service.current_session(session.access_token) is None
+        assert qa.service.refresh(session.refresh_token) is None
+    assert qa.service.current_session(unaffected.access_token).subject == other.email
+
+
+def test_qa_log_13_cross_origin_cookie_refresh_leaves_session_usable(qa, monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "AUTH_PUBLIC_WEB_URL", "https://qa.example.test")
+    session = qa.service._create_session(qa.users[0])
+    qa.http.cookies.set("refresh_token", session.refresh_token)
+    denied = qa.http.post("/auth/refresh", json={}, headers={"Origin": "https://other.example.test"})
+    assert denied.status_code == 403 and not denied.headers.get_list("set-cookie")
+    assert qa.service.current_session(session.access_token) is not None
+    allowed = qa.http.post("/auth/refresh", json={}, headers={"Origin": "https://qa.example.test"})
+    assert allowed.status_code == 200
+    assert allowed.json()["session_id"] == session.session_id
+    assert qa.service.current_session(session.access_token) is None
+
+
+def test_qa_log_14_orphan_refresh_index_cannot_rebuild_a_missing_session(qa):
+    session, unaffected = (qa.service._create_session(user) for user in qa.users)
+    qa.redis.delete(qa.service._session_key(session.session_id))
+    assert qa.redis.exists(qa.service._token_key("refresh", session.refresh_token))
+    assert qa.service.refresh(session.refresh_token) is None
+    assert not qa.redis.exists(qa.service._session_key(session.session_id))
+    assert qa.service.current_session(unaffected.access_token).subject == qa.users[1].email
+
+
+def test_qa_log_15_concurrent_recovery_regeneration_accepts_one_totp(qa, qa_mfa_clock, monkeypatch):
+    user = qa.users[0]
+    code = _qa_enroll_mfa(user, ("A1B2C3D4E5",)).at(qa_mfa_clock.now)
+    first_checked, release = Event(), Event()
+    second_backend = Queue()
+    load_user = mfa_service._user
+    verify = mfa_service.verify_user_code
+
+    def observe_user(db, subject, **kwargs):
+        if first_checked.is_set():
+            second_backend.put(db.scalar(select(func.pg_backend_pid())))
+        return load_user(db, subject, **kwargs)
+
+    def hold_first(db, account, candidate):
+        result = verify(db, account, candidate)
+        if not first_checked.is_set():
+            assert result
+            first_checked.set()
+            assert release.wait(10)
+        return result
+
+    def regenerate():
+        try:
+            return mfa_service.regenerate_recovery_codes(user.email, PASSWORD, code)
+        except MfaError as exc:
+            assert str(exc) == "MFA code is invalid"
+            return []
+
+    monkeypatch.setattr(mfa_service, "_user", observe_user)
+    monkeypatch.setattr(mfa_service, "verify_user_code", hold_first)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(regenerate)
+        try:
+            assert first_checked.wait(5)
+            second = pool.submit(regenerate)
+            pid = second_backend.get(timeout=5)
+            deadline = monotonic() + 5
+            with SessionLocal() as observer:
+                while not second.done() and monotonic() < deadline:
+                    if observer.scalar(select(func.pg_blocking_pids(pid))):
+                        break
+                    sleep(0.01)
+                else:
+                    assert second.done(), "The second regeneration did not complete or wait for a lock"
+        finally:
+            release.set()
+        winner, loser = first.result(timeout=10), second.result(timeout=10)
+    assert len(winner) == 8 and loser == []
+    assert mfa_service.status(user.email)[-1] == 8
+
+
+def test_qa_log_16_expired_challenge_during_verification_rolls_back_recovery_code(qa, monkeypatch):
+    user = qa.users[0]
+    backup = "A1B2C3D4E5"
+    _qa_enroll_mfa(user, (backup,))
+    ticket = qa.service._create_mfa_challenge(user).mfa_ticket
+    verify = mfa_service.verify_user_code
+
+    def expire_after_verification(db, account, candidate):
+        assert verify(db, account, candidate)
+        qa.redis.delete(qa.service._token_key("mfa", ticket))
+        return True
+
+    with monkeypatch.context() as changes:
+        changes.setattr(mfa_service, "verify_user_code", expire_after_verification)
+        assert qa.service.complete_mfa_challenge(ticket, backup) is None
+
+    assert not list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))
+    assert mfa_service.status(user.email)[-1] == 1
+    fresh = qa.service._create_mfa_challenge(user).mfa_ticket
+    assert qa.service.complete_mfa_challenge(fresh, backup) is not None
+
+
+def test_qa_log_17_enrollment_stores_actual_totp_step_and_prevents_replay(qa, qa_mfa_clock):
+    user = qa.users[0]
+    secret, _ = mfa_service.setup(user.email)
+    totp = pyotp.TOTP(secret)
+    next_window = qa_mfa_clock.now + timedelta(seconds=30)
+    code = totp.at(next_window)
+    assert len(mfa_service.confirm(user.email, code)) == 8
+    qa_mfa_clock.now = next_window
+    ticket = qa.service._create_mfa_challenge(user).mfa_ticket
+    assert qa.service.complete_mfa_challenge(ticket, code) is None
+    with SessionLocal() as db:
+        account = db.get(UserEntity, user.id)
+        assert account.mfa_enabled and account.mfa_pending_secret_ciphertext is None
+        assert account.mfa_last_used_step == totp.timecode(next_window)
+
+
+def test_qa_log_18_wrong_mfa_reauthentication_preserves_codes_and_step(qa, qa_mfa_clock):
+    user = qa.users[0]
+    totp = _qa_enroll_mfa(user, ("A1B2C3D4E5",))
+    code = totp.at(qa_mfa_clock.now)
+    with SessionLocal() as db:
+        previous = db.scalars(select(MfaRecoveryCodeEntity).filter_by(user_id=user.id)).one().id
+
+    with pytest.raises(MfaError, match="Password is invalid"):
+        mfa_service.regenerate_recovery_codes(user.email, "synthetic-invalid-password", code)
+    with SessionLocal() as db:
+        account = db.get(UserEntity, user.id)
+        assert account.mfa_last_used_step is None
+        assert db.get(MfaRecoveryCodeEntity, previous).consumed_at is None
+    assert len(mfa_service.regenerate_recovery_codes(user.email, PASSWORD, code)) == 8
+
+
+def test_qa_log_19_distinct_challenges_cannot_reuse_one_totp_step(qa, qa_mfa_clock):
+    user = qa.users[0]
+    code = _qa_enroll_mfa(user).at(qa_mfa_clock.now)
+    tickets = [qa.service._create_mfa_challenge(user).mfa_ticket for _ in range(2)]
+    ready = Barrier(2, timeout=5)
+
+    def complete(ticket):
+        ready.wait()
+        return qa.service.complete_mfa_challenge(ticket, code)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(complete, tickets))
+    assert sum(result is not None for result in results) == 1
+    assert len(list(qa.redis.scan_iter(f"{qa.prefix}:session:*"))) == 1
+    with SessionLocal() as db:
+        events = db.scalars(select(MfaSecurityEventEntity.action).filter_by(user_id=user.id)).all()
+        assert sorted(events) == ["mfa.challenge_failed", "mfa.challenge_succeeded"]

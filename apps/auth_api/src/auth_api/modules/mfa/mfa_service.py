@@ -34,16 +34,17 @@ class MfaService:
 
     def confirm(self, subject: str, code: str) -> list[str]:
         with SessionLocal.begin() as database:
-            user = self._user(database, subject)
+            user = self._user(database, subject, lock=True)
             if not user.mfa_pending_secret_ciphertext:
                 raise MfaError("MFA setup has not been started")
             secret = decrypt_secret(user.mfa_pending_secret_ciphertext)
-            if not self._verify_totp(secret, code):
+            step = self._matching_totp_step(secret, code.replace(" ", ""))
+            if step is None:
                 raise MfaError("MFA code is invalid")
             user.mfa_secret_ciphertext = user.mfa_pending_secret_ciphertext
             user.mfa_pending_secret_ciphertext = None
             user.mfa_enabled = True
-            user.mfa_last_used_step = pyotp.TOTP(secret).timecode(DateTimeService.utc_now())
+            user.mfa_last_used_step = step
             database.execute(
                 delete(MfaRecoveryCodeEntity).where(MfaRecoveryCodeEntity.user_id == user.id)
             )
@@ -72,7 +73,7 @@ class MfaService:
 
     def regenerate_recovery_codes(self, subject: str, password: str, code: str) -> list[str]:
         with SessionLocal.begin() as database:
-            user = self._user(database, subject)
+            user = self._user(database, subject, lock=True)
             if not verify_password(password, user.password_hash):
                 raise MfaError("Password is invalid")
             if not user.mfa_enabled or not self.verify_user_code(database, user, code):
@@ -94,9 +95,8 @@ class MfaService:
         normalized = code.replace("-", "").replace(" ", "").upper()
         if user.mfa_secret_ciphertext:
             secret = decrypt_secret(user.mfa_secret_ciphertext)
-            totp = pyotp.TOTP(secret)
-            if totp.verify(normalized, valid_window=1):
-                step = totp.timecode(DateTimeService.utc_now())
+            step = self._matching_totp_step(secret, normalized)
+            if step is not None:
                 if user.mfa_last_used_step is not None and step <= user.mfa_last_used_step:
                     return False
                 user.mfa_last_used_step = step
@@ -125,16 +125,22 @@ class MfaService:
         )
 
     @staticmethod
-    def _verify_totp(secret: str, code: str) -> bool:
-        return pyotp.TOTP(secret).verify(code.replace(" ", ""), valid_window=1)
+    def _matching_totp_step(secret: str, code: str) -> int | None:
+        totp = pyotp.TOTP(secret)
+        now = DateTimeService.utc_now()
+        step = totp.timecode(now)
+        for offset in (0, -1, 1):
+            if pyotp.utils.strings_equal(code, totp.at(now, offset)):
+                return step + offset
+        return None
 
     @staticmethod
-    def _user(database, subject: str) -> UserEntity:
-        user = database.scalar(
-            select(UserEntity)
-            .where(UserEntity.email == subject.lower(), UserEntity.deleted_at.is_(None))
+    def _user(database, subject: str, *, lock: bool = False) -> UserEntity:
+        statement = (
+            select(UserEntity).where(UserEntity.email == subject.lower(), UserEntity.deleted_at.is_(None))
             .limit(1)
         )
+        user = database.scalar(statement.with_for_update() if lock else statement)
         if user is None:
             raise MfaError("User not found")
         return user

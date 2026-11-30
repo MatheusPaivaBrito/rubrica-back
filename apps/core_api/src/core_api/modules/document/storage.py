@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from base64 import b64decode, b64encode
+from collections.abc import Callable
 from hashlib import sha256
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,6 +24,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from prometheus_client import Histogram
 
+
+logger = logging.getLogger(__name__)
 
 _ENCRYPTED_DOCUMENT_MAGIC_V1 = b"RUBRICA-DOC\x00\x01"
 _ENCRYPTED_DOCUMENT_MAGIC_V2 = b"RUBRICA-DOC\x00\x02"
@@ -46,16 +50,23 @@ class DocumentDecryptionError(OSError):
     """Stored object is not authentic for the configured application key."""
 
 
-def _read_exact(stream: BinaryIO, length: int) -> bytes:
+def _read_prefix(stream: BinaryIO, length: int) -> bytes:
     parts: list[bytes] = []
     remaining = length
     while remaining:
         chunk = stream.read(remaining)
         if not chunk:
-            raise DocumentDecryptionError("Stored document is truncated")
+            break
         parts.append(chunk)
         remaining -= len(chunk)
     return b"".join(parts)
+
+
+def _read_exact(stream: BinaryIO, length: int) -> bytes:
+    content = _read_prefix(stream, length)
+    if len(content) != length:
+        raise DocumentDecryptionError("Stored document is truncated")
+    return content
 
 
 class _PrefixedReader(io.RawIOBase):
@@ -142,7 +153,7 @@ class _ChunkDecryptReader(io.RawIOBase):
     def _next_chunk(self) -> bytes:
         if self._terminal_seen:
             return b""
-        encoded_length = self._source.read(_LENGTH.size)
+        encoded_length = _read_prefix(self._source, _LENGTH.size)
         if not encoded_length:
             raise DocumentDecryptionError("Stored document has no authenticated terminator")
         if len(encoded_length) != _LENGTH.size:
@@ -221,11 +232,18 @@ class LocalDocumentStorage(DocumentStorage):
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         size = 0
         destination.touch(mode=0o600, exist_ok=False)
-        with destination.open("wb") as output:
-            while chunk := stream.read(1024 * 1024):
-                size += len(chunk)
-                output.write(chunk)
-        destination.chmod(0o400)
+        try:
+            with destination.open("wb") as output:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    output.write(chunk)
+            destination.chmod(0o400)
+        except Exception:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("document_storage_partial_cleanup_failed")
+            raise
         return key, size
 
     def get(self, storage_key: str) -> BinaryIO:
@@ -326,7 +344,10 @@ class R2DocumentStorage(DocumentStorage):
     def _wrap_aad(storage_key: str) -> bytes:
         return b"rubrica-object-dek-v2\x00" + storage_key.encode("utf-8")
 
-    def _encrypt_stream(self, storage_key: str, source: BinaryIO, destination: BinaryIO) -> int:
+    def _encrypt_stream(
+        self, storage_key: str, source: BinaryIO, destination: BinaryIO,
+        *, update_digest: Callable[[bytes], None] | None = None,
+    ) -> int:
         dek = os.urandom(32)
         wrap_nonce = os.urandom(_AES_GCM_NONCE_BYTES)
         wrapped_dek = AESGCM(self._document_kek(storage_key)).encrypt(
@@ -356,6 +377,8 @@ class R2DocumentStorage(DocumentStorage):
         index = 0
         while chunk := source.read(self._encryption_chunk_bytes):
             total += len(chunk)
+            if update_digest is not None:
+                update_digest(chunk)
             nonce = os.urandom(_AES_GCM_NONCE_BYTES)
             aad = self._chunk_aad(storage_key, header_digest, index, len(chunk))
             destination.write(_LENGTH.pack(len(chunk)))
@@ -477,9 +500,14 @@ class R2DocumentStorage(DocumentStorage):
         return plaintext_size
 
     def get(self, storage_key: str) -> BinaryIO:
+        response = self._get_object(storage_key)
+        stream, _ = self._open_document(storage_key, response["Body"])
+        return stream
+
+    def _get_object(self, storage_key: str) -> dict:
         self._validate_key(storage_key)
         try:
-            response = self.client.get_object(
+            return self.client.get_object(
                 Bucket=self.bucket,
                 Key=self._object_key(storage_key),
             )
@@ -488,18 +516,24 @@ class R2DocumentStorage(DocumentStorage):
             if code in {"NoSuchKey", "404", "NotFound"}:
                 raise FileNotFoundError(storage_key) from exc
             raise
-        source = _ObservedReader(response["Body"])
-        magic = source.read(len(_ENCRYPTED_DOCUMENT_MAGIC_V2))
-        if magic == _ENCRYPTED_DOCUMENT_MAGIC_V2:
-            return self._open_v2(storage_key, source)
-        if magic == _ENCRYPTED_DOCUMENT_MAGIC_V1:
-            content = magic + source.read()
+
+    def _open_document(self, storage_key: str, body: BinaryIO) -> tuple[BinaryIO, bool]:
+        source = _ObservedReader(body)
+        try:
+            magic = _read_prefix(source, len(_ENCRYPTED_DOCUMENT_MAGIC_V2))
+            if magic == _ENCRYPTED_DOCUMENT_MAGIC_V2:
+                return self._open_v2(storage_key, source), True
+            if magic == _ENCRYPTED_DOCUMENT_MAGIC_V1:
+                content = magic + source.read()
+                plaintext = self._decrypt_v1(storage_key, content)
+                source.close()
+                return io.BytesIO(plaintext), False
+            if self._allow_legacy_plaintext:
+                return io.BufferedReader(_PrefixedReader(magic, source)), False
+            raise DocumentDecryptionError("Legacy plaintext document storage is disabled")
+        except Exception:
             source.close()
-            return io.BytesIO(self._decrypt_v1(storage_key, content))
-        if self._allow_legacy_plaintext:
-            return io.BufferedReader(_PrefixedReader(magic, source))
-        source.close()
-        raise DocumentDecryptionError("Legacy plaintext document storage is disabled")
+            raise
 
     def migrate_legacy_object(
         self,
@@ -509,49 +543,46 @@ class R2DocumentStorage(DocumentStorage):
         apply: bool = False,
     ) -> Literal["encrypted", "legacy", "migrated"]:
         """Verify one referenced object and optionally encrypt a legacy plaintext value."""
-        self._validate_key(storage_key)
-        try:
-            response = self.client.get_object(
-                Bucket=self.bucket,
-                Key=self._object_key(storage_key),
-            )
-        except ClientError as exc:
-            code = str(exc.response.get("Error", {}).get("Code", ""))
-            if code in {"NoSuchKey", "404", "NotFound"}:
-                raise FileNotFoundError(storage_key) from exc
-            raise
-        raw = response["Body"]
-        magic = raw.read(len(_ENCRYPTED_DOCUMENT_MAGIC_V2))
-        already_v2 = magic == _ENCRYPTED_DOCUMENT_MAGIC_V2
-        raw.close()
+        response = self._get_object(storage_key)
+        stream, already_v2 = self._open_document(storage_key, response["Body"])
         digest = sha256()
-        with self.get(storage_key) as current:
-            with SpooledTemporaryFile(max_size=_SPOOL_MEMORY_BYTES, mode="w+b") as plaintext:
+        with stream as current:
+            if already_v2 or not apply:
                 while chunk := current.read(self._encryption_chunk_bytes):
                     digest.update(chunk)
-                    plaintext.write(chunk)
                 if digest.hexdigest() != expected_sha256:
                     raise DocumentDecryptionError(
                         "Stored document digest does not match the database"
                     )
-                if already_v2:
-                    return "encrypted"
-                if not apply:
-                    return "legacy"
-                plaintext.seek(0)
-                with SpooledTemporaryFile(max_size=_SPOOL_MEMORY_BYTES, mode="w+b") as encrypted:
-                    self._encrypt_stream(storage_key, plaintext, encrypted)
-                    encrypted.seek(0)
+                return "encrypted" if already_v2 else "legacy"
+            etag = response.get("ETag")
+            if not isinstance(etag, str) or not etag or etag == "*":
+                raise DocumentDecryptionError("Stored document has no ETag for conditional migration")
+            with SpooledTemporaryFile(max_size=_SPOOL_MEMORY_BYTES, mode="w+b") as encrypted:
+                self._encrypt_stream(storage_key, current, encrypted, update_digest=digest.update)
+                if digest.hexdigest() != expected_sha256:
+                    raise DocumentDecryptionError(
+                        "Stored document digest does not match the database"
+                    )
+                encrypted.seek(0)
+                try:
                     self.client.put_object(
                         Bucket=self.bucket,
                         Key=self._object_key(storage_key),
                         Body=encrypted,
                         ContentType="application/octet-stream",
+                        IfMatch=etag,
                         Metadata={
                             "rubrica-encryption": "aes-256-gcm-chunked-v2",
                             "rubrica-sha256": expected_sha256,
                         },
                     )
+                except ClientError as exc:
+                    code = str(exc.response.get("Error", {}).get("Code", ""))
+                    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    if code in {"PreconditionFailed", "412"} or status == 412:
+                        raise DocumentDecryptionError("Stored document changed before migration") from None
+                    raise
         with self.get(storage_key) as migrated:
             verified = sha256()
             while chunk := migrated.read(self._encryption_chunk_bytes):
@@ -586,6 +617,18 @@ _STORAGE_KEY = re.compile(r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")
 def validate_storage_key(storage_key: str) -> None:
     if len(storage_key) > 240 or not _STORAGE_KEY.fullmatch(storage_key):
         raise FileNotFoundError(storage_key)
+
+
+def storage_key_matches_document(storage_key: str, tenant_id, document_id) -> bool:
+    if not storage_key.startswith("tenants/"):
+        # Historical documents retain their original opaque keys.
+        return True
+    scope = _SCOPED_STORAGE_KEY.fullmatch(storage_key)
+    return (
+        scope is not None
+        and scope["tenant"] == str(tenant_id)
+        and scope["document"] == str(document_id)
+    )
 
 
 def document_version_storage_scope(tenant_id, account_id, document_id) -> str:

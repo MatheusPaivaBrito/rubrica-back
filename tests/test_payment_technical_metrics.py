@@ -53,8 +53,9 @@ def test_webhook_counts_only_processing_errors_after_validation(monkeypatch):
     provider = MagicMock()
     provider.construct_webhook_event.side_effect = [
         InvalidWebhookSignatureError(),
-        {"type": "invoice.payment_failed"},
-        {"type": "invoice.payment_succeeded"},
+        {"id": "evt_bad", "type": "invoice.payment_succeeded", "data": {"object": []}},
+        {"id": "evt_failed", "type": "invoice.payment_failed", "data": {"object": {"id": "in_failed"}}},
+        {"id": "evt_paid", "type": "invoice.payment_succeeded", "data": {"object": {"id": "in_paid"}}},
     ]
     service = BillingService(provider)
     process = MagicMock(side_effect=[None, TimeoutError()])
@@ -63,7 +64,10 @@ def test_webhook_counts_only_processing_errors_after_validation(monkeypatch):
 
     with pytest.raises(WorkflowError):
         service.receive_webhook(b"test", "invalid")
+    with pytest.raises(WorkflowError, match="Invalid Stripe webhook event"):
+        service.receive_webhook(b"test", "invalid-event")
     process.assert_not_called()
+    assert payment_failure_sample().value == initial
     service.receive_webhook(b"test", "valid")
     assert payment_failure_sample().value == initial
 

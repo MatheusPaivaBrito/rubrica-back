@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core_api.infrastructure.database.connection import BaseEntity
@@ -9,6 +9,13 @@ from core_api.infrastructure.database.connection import BaseEntity
 
 class SignatureRequestEntity(BaseEntity):
     __tablename__ = "signature_requests"
+    __table_args__ = (
+        UniqueConstraint("id", "document_id", name="uq_signature_requests_id_document"),
+        ForeignKeyConstraint(
+            ["parent_request_id", "document_id"], ["signature_requests.id", "signature_requests.document_id"],
+            name="fk_signature_requests_parent_document",
+        ),
+    )
 
     document_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("documents.id", ondelete="RESTRICT"), index=True)
     document_version: Mapped[int]
@@ -36,7 +43,10 @@ class SignatureRequestEntity(BaseEntity):
 
 class SignerEntity(BaseEntity):
     __tablename__ = "signers"
-    __table_args__ = (UniqueConstraint("signature_request_id", "auth_user_id"),)
+    __table_args__ = (
+        UniqueConstraint("signature_request_id", "auth_user_id"),
+        UniqueConstraint("id", "signature_request_id", name="uq_signers_id_request"),
+    )
 
     signature_request_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("signature_requests.id", ondelete="RESTRICT"), index=True)
     auth_user_id: Mapped[str] = mapped_column(String(255), index=True)
@@ -59,6 +69,10 @@ class SignerEntity(BaseEntity):
 class SignatureEntity(BaseEntity):
     __tablename__ = "signatures"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["signer_id", "signature_request_id"], ["signers.id", "signers.signature_request_id"],
+            name="fk_signatures_signer_request",
+        ),
         UniqueConstraint("signature_request_id", "signer_id"),
         UniqueConstraint("signature_request_id", "auth_user_id"),
     )
@@ -78,6 +92,10 @@ class SignatureEntity(BaseEntity):
 class SignatureOperationEntity(BaseEntity):
     __tablename__ = "signature_operations"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["signer_id", "signature_request_id"], ["signers.id", "signers.signature_request_id"],
+            name="fk_signature_operations_signer_request",
+        ),
         UniqueConstraint("signature_request_id", "signer_id"),
     )
 

@@ -28,6 +28,8 @@ def referenced_objects() -> dict[str, str]:
             )
         ):
             if key and digest:
+                if key in objects and objects[key] != digest:
+                    raise RuntimeError("Stored object has conflicting hashes in the database")
                 objects[key] = digest
     return objects
 

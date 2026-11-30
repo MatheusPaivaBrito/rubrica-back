@@ -77,8 +77,8 @@ A coluna de evidência usa **I** para `tests/test_auth_qa_integration.py`, **S**
 | LOG-10 | Exclusão física e lógica com flag ativa preservada no segundo caso. | Exclusão lógica permitia login. O Auth passou a excluir registros apagados e verificar o estado da conta. Ambas as variantes negam acesso e preservam inventário e versão. I `test_denied_login_preserves_identity_and_sessions[10-*]` (I:101). | CORRIGIDO E REVALIDADO |
 | LOG-11 | Onze requisições limitadas em Redis sintético. | Apenas dez chegaram ao verificador do banco. S `test_login_attempts_are_limited_with_real_redis` (S:173), em conjunto com o TTL de LOG-16. | COBERTO E REVALIDADO |
 | LOG-12 | Mesmo e-mail, duas origens declaradas e capitalização variada, com contador pré-carregado. | Uma única chave atingiu 11. A tentativa acima do teto, mesmo com senha válida, foi negada. I `test_changing_origin_header_cannot_reset_account_limit` (I:174). | APROVADO POR EVIDÊNCIA |
-| LOG-13 | Origem única, várias contas, implantação Cloudflare/Nginx. | O template web limita `/auth/` por IP e a regra Cloudflare é documentada. Nginx efetivo e Cloudflare não estão disponíveis nesta rodada. Falta verificar a regra ativa e um ensaio autorizado de baixo volume. | BLOQUEADO |
-| LOG-14 | Headers de origem diferentes em Auth e confiança no proxy implantado. | I `test_changing_origin_header_cannot_reset_account_limit` (I:174) confirma que três headers não reiniciam o limite por e-mail. O template reescreve `X-Real-IP`, mas confia em faixas privadas amplas. Falta comprovar conexões permitidas ao proxy e o cabeçalho efetivo, sem simular tráfego no host compartilhado. | DEPENDENTE DE VALIDAÇÃO HUMANA |
+| LOG-13 | Origem única, várias contas, implantação Cloudflare/Nginx. | O operador confirmou a ativação da regra de limite por IP. O formulário validado mostrava dez requisições por dez segundos e bloqueio por dez segundos. Falta evidência de aplicação e do Nginx efetivo. | BLOQUEADO |
+| LOG-14 | Headers de origem diferentes em Auth e confiança no proxy implantado. | I `test_changing_origin_header_cannot_reset_account_limit` (I:174) confirma que três headers não reiniciam o limite por e-mail. Em staging, uma requisição autenticada pelo Cloudflare Access retornou 200 e seu IP no access log do web bateu com o informado pela borda. A revisão de acesso direto aos proxies e de faixas privadas confiáveis continua pendente. | DEPENDENTE DE VALIDAÇÃO HUMANA |
 | LOG-15 | Falha no Redis antes da consulta de usuário. | HTTP 500, a consulta ao PostgreSQL não foi invocada e nenhuma sessão foi gravada. Nova tentativa legítima funcionou ao remover a falha. I `test_redis_failure_does_not_fall_back_to_unlimited_login` (I:184). | APROVADO POR EVIDÊNCIA |
 | LOG-16 | Chave de contador sem TTL representa interrupção antiga. | O contador excedido podia permanecer permanente. Incremento e TTL são atômicos e chaves antigas sem TTL ganham prazo. I `test_rate_limit_has_a_deadline_after_legacy_interrupted_increment` (I:199). Terceiros ainda podem refazer o bloqueio temporário conforme política atual. | CORRIGIDO E REVALIDADO |
 | LOG-17 | Conta bloqueada por limite temporário. | Ao expirar a chave real no Redis, login válido volta a funcionar e remove o contador. I `test_login_recovers_after_window_expires` (I:206). | APROVADO POR EVIDÊNCIA |
@@ -103,7 +103,7 @@ A coluna de evidência usa **I** para `tests/test_auth_qa_integration.py`, **S**
 | LOG-36 | Link de recuperação vencido em PostgreSQL. | HTTP 422, sem alteração de hash, versão ou consumo. I `test_expired_recovery_link_does_not_change_password_or_consume_link` (I:346). | APROVADO POR EVIDÊNCIA |
 | LOG-37 | Duas transações tentam o mesmo link em paralelo. | Uma operação efetiva, versão incrementada uma vez e token consumido. I `test_two_password_resets_with_one_token_update_once` (I:356). | APROVADO POR EVIDÊNCIA |
 | LOG-38 | Duas emissões concorrentes para a mesma conta. | Ambas deixavam links válidos quando partiam sem link anterior. Emissão e consumo agora serializam pelo usuário, na mesma ordem de locks. I `test_concurrent_recovery_issuance_leaves_only_one_unused_token` (I:376) limita a um link utilizável. Envio externo de e-mail foi simulado. | CORRIGIDO E REVALIDADO |
-| LOG-39 | Origem e destinatários sintéticos, proteções implantadas. | Turnstile e caminho por IP constam na configuração e `test_turnstile_accepts_the_expected_account_action` (T:55) valida a ação simulada. Não há limite próprio por destinatário no trecho de recuperação. Falta comprovar controle externo e decidir se por destinatário é requisito. | BLOQUEADO |
+| LOG-39 | Origem e destinatários sintéticos, proteções implantadas. | `test_turnstile_accepts_the_expected_account_action` (T:55) valida a ação simulada. A regra ativa reportada inclui `/auth/password-recovery`. Falta evidência de aplicação do limite. O fluxo de recuperação não tem limite próprio por destinatário. | BLOQUEADO |
 | LOG-40 | Token do usuário A acompanhado de identidade de B no corpo. | Apenas A muda de versão. Hash e versão de B preservados. I `test_recovery_request_cannot_override_token_owner` (I:411). | APROVADO POR EVIDÊNCIA |
 | LOG-41 | Sessão ainda válida depois de registrar desligamento no workspace. | Leitura antes 200, depois 403 no tenant. O token segue válido para acessar a lista de workspaces. I `test_same_session_loses_workspace_access_after_offboarding` (I:570). | APROVADO POR EVIDÊNCIA |
 | LOG-42 | Sessão de administrador, associação rebaixada para membro no banco. | Rota administrativa passa a retornar 403 sem exigir novo login. Leitura geral segue disponível. I `test_same_session_loses_admin_permission_after_role_change` (I:581). | APROVADO POR EVIDÊNCIA |
@@ -114,7 +114,7 @@ A coluna de evidência usa **I** para `tests/test_auth_qa_integration.py`, **S**
 | LOG-47 | Retornos externos absolutos, relativos ao protocolo, esquema não HTTP, barras invertidas e caminho legítimo. | Teste Angular direcionou os quatro casos externos ao dashboard e preservou o link legítimo. F `login return destination` (F:9). Sem navegador real. | APROVADO POR EVIDÊNCIA |
 | LOG-48 | Falha injetada no estabelecimento da conexão ao PostgreSQL. | HTTP 500, sem índice de access ou sessão. Login legítimo recupera ao remover a falha. I `test_postgres_connection_failure_does_not_issue_session` (I:448). | APROVADO POR EVIDÊNCIA |
 | LOG-49 | Interrupção simulada entre escritas ou antes de EXEC. | Escritas separadas deixavam sessão órfã. Uma transação Redis garante que, antes de EXEC, nenhum estado parcial fique visível. A instância recriada autentica normalmente. I `test_interrupted_session_write_leaves_no_partial_indexes` (I:464). Não foi simulado failover ou perda de persistência Redis. | CORRIGIDO E REVALIDADO |
-| LOG-50 | Erros em login, reset, MFA e refresh, além dos logs no caminho dos links. | A API ecoava segredos em 422. O ajuste local passou em I `test_auth_validation_does_not_echo_secrets_or_log_request_bodies` (I:499). Em staging, os dois proxies registraram os marcadores fictícios da query e do Referer. A confirmação abrange os logs de origem de staging. | VULNERABILIDADE ENCONTRADA |
+| LOG-50 | Erros em login, reset, MFA e refresh, além dos logs no caminho dos links. | A API ecoava segredos em 422. O ajuste local passou em I `test_auth_validation_does_not_echo_secrets_or_log_request_bodies` (I:499). O teste em staging reproduziu a exposição nos dois proxies. Após a correção, ambos registraram `query=0 referer=0 trace=2` com HTTP 200 nas duas rotas. Revalidação dos access logs de staging. | CORRIGIDO E REVALIDADO |
 
 ## Casos adicionais
 
@@ -123,7 +123,7 @@ A coluna de evidência usa **I** para `tests/test_auth_qa_integration.py`, **S**
 
 ## Ameaças residuais e aprovação humana
 
-1. **Crítica, LOG-50.** `account_service.py:177` e `:220` geram links de reset e ativação com token na query. A coleta em staging confirmou que o gateway e o web registram a query e o Referer. O formato combined padrão do Nginx inclui ambos. O ensaio usou apenas marcadores fictícios. A exposição em produção, os destinos de coleta e os logs históricos continuam sem verificação. [Formato de log do Nginx](https://nginx.org/en/docs/http/ngx_http_log_module.html)
+1. **LOG-50 após a correção.** A primeira coleta em staging confirmou que o gateway e o web registravam query e Referer. A repetição com marcadores fictícios confirmou a sanitização dos access logs após a atualização. A evidência de staging não abrange produção, logs de erro, agregadores ou logs históricos. [Formato de log do Nginx](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 2. **Alta, LOG-13/14/39.** Confirmar topologia do túnel, origens confiáveis, reescrita de cabeçalhos e resposta 429 com origem controlada. Confirmar controle de recuperação por destinatário e tratamento de falha do provedor de e-mail. A ficha local não prova regras efetivas do Cloudflare ou do Nginx implantado.
 3. **Alta, LOG-25/29/44/46/52.** Conferir separação de Redis dos projetos e cookies reais no navegador. Exercitar duas abas para renovar e trocar de workspace. A prova backend registra o destino por requisição e preserva a política de replay.
 4. **Alta, LOG-03/51.** Medida local pequena não elimina diferenças de latência entre redes e hashes legados. Revisar necessidade de política de senhas antigas e verificar que a interface comunica o teto em bytes antes da homologação.
@@ -132,8 +132,8 @@ A coluna de evidência usa **I** para `tests/test_auth_qa_integration.py`, **S**
 
 | Quando | ID | Autorização ou decisão necessária | Trabalho que o QA pode adiantar |
 |---|---|---|---|
-| Antes da homologação | LOG-50 | Atualizar os dois proxies de staging e enviar as contagens da coleta pós-correção. O ensaio inicial confirmou o problema. | A sanitização está nos templates de origem. O deploy de produção e qualquer ação sobre logs históricos ficam para uma decisão separada. |
-| Na mesma janela de staging | LOG-13/14/39 | Conferência autorizada em 28/11/2026. Falta evidência da regra ativa da zona, com origem de contagem, rotas, janela, limite e ação. | Usar a evidência do painel e um ensaio de baixo volume com contas sintéticas depois de obter acesso autenticado. |
+| Antes da publicação em produção | LOG-50 | Atualização e coleta de staging concluídas. A publicação em produção e qualquer ação sobre logs históricos exigem decisões separadas. | Reutilizar o coletor após a implantação autorizada, com escopo adequado ao ambiente. |
+| Antes de concluir a homologação da borda | LOG-13/14/39 | Regra ativa confirmada pelo operador. A expressão por caminho tem escopo de zona. IP no caminho Cloudflare → Nginx confirmado em uma requisição. O operador confirmou que a conta de teste entrou e abriu o painel em staging com a regra ativa. Falta revisar alcance direto dos proxies e verificar evento correspondente de bloqueio quando houver. | Consultar Security Events sem induzir bloqueios e conferir a configuração efetiva do Nginx. [Security Events](https://developers.cloudflare.com/waf/analytics/security-events/) |
 | Se a validação reproduzir um problema | LOG-39/52 | Decidir um limite por destinatário ou uma mudança na política de replay somente se os controles atuais se mostrarem insuficientes e a correção exigir mudança de regra. | Testar a concorrência em navegador local assim que houver um executor disponível. |
 | Se houver proposta de migração | LOG-51 | Aprovar a política para senhas antigas caso a migração exija redefinição ou invalidação de credenciais. | Preservar a compatibilidade atual e validar o limite de novas senhas. |
 
@@ -141,7 +141,7 @@ Ao encontrar um item que depende do responsável, comunicar no chat e registrar 
 
 ### Ensaio remoto de staging em 28/11/2026
 
-Às 15:42:51 UTC, três GETs HTTPS sem sessão consultaram `/reset-password`, `/verify-email` e `/auth/turnstile/config`, com um marcador fictício na query. As três respostas foram HTTP 302 para o Cloudflare Access, com os identificadores de requisição `a61a7c23988df191-GRU`, `a61a7c245e7c1ba8-GRU` e `a61a7c253a3eb23d-GRU`. O cliente preservou a validação TLS e parou no redirecionamento. Isso confirma a barreira pública de acesso. Ainda falta evidência de que as rotas chegam aos proxies, de como a query é registrada e das regras de limite. O alias `oracle` não está configurado neste container, e o painel Cloudflare não está conectado à sessão de QA.
+Às 15:42:51 UTC, três GETs HTTPS sem sessão consultaram `/reset-password`, `/verify-email` e `/auth/turnstile/config`, com um marcador fictício na query. As três respostas foram HTTP 302 para o Cloudflare Access, com os identificadores de requisição `a61a7c23988df191-GRU`, `a61a7c245e7c1ba8-GRU` e `a61a7c253a3eb23d-GRU`. O cliente preservou a validação TLS e parou no redirecionamento. Isso confirma a barreira pública de acesso. A evidência dos proxies vem da coleta interna executada pelo operador. O painel Cloudflare não está conectado à sessão de QA e as regras de limite continuam sem verificação.
 
 #### Coleta de contagens no servidor de staging
 
@@ -177,7 +177,7 @@ O teste interno confirma apenas os logs de origem. Para a borda, registrar a reg
 
 ### Resultado do coletor no servidor de staging
 
-O operador confirmou que `make staging-smoke` passou e retornou estas contagens, sem compartilhar linhas dos logs.
+Na primeira coleta, o operador confirmou que `make staging-smoke` passou e retornou estas contagens, sem compartilhar linhas dos logs.
 
 ```text
 /reset-password HTTP/1.1 200
@@ -186,13 +186,26 @@ rubrica-staging-gateway-1 query=2 referer=2
 rubrica-staging-web-1 query=2 referer=2
 ```
 
-Cada proxy registrou os dois marcadores de URL e os dois de Referer. **LOG-50 continua bloqueando a homologação.** O template `infra/gateway/nginx.staging.conf` é montado pelo Compose de staging. O web usa `rubrica-front/nginx.conf` pelo `Dockerfile.prod` e o mesmo template atende a configuração do web de produção no repositório.
+Cada proxy registrou os dois marcadores de URL e os dois de Referer. O template `infra/gateway/nginx.staging.conf` é montado pelo Compose de staging. O web usa `rubrica-front/nginx.conf` pelo `Dockerfile.prod` e o mesmo template atende a configuração do web de produção no repositório.
 
-Os templates `infra/gateway/nginx.staging.conf`, `infra/gateway/nginx.conf` e `rubrica-front/nginx.conf` passam a usar um formato de access log com método, rota sanitizada, status e ID da requisição. A query e o Referer saem do formato, e o caminho de assinatura fica mascarado. A correção ainda precisa da revalidação em staging com `query=0 referer=0 trace=2` nos dois proxies. Ela cobre os access logs futuros. Logs de erro, agregadores, arquivos históricos e a regra de limite no Cloudflare exigem verificação própria.
+Os templates `infra/gateway/nginx.staging.conf`, `infra/gateway/nginx.conf` e `rubrica-front/nginx.conf` passam a usar um formato de access log com método, rota sanitizada, status e ID da requisição. A query e o Referer saem do formato, e o caminho de assinatura fica mascarado. A correção cobre os access logs futuros. Logs de erro, agregadores, arquivos históricos e a regra de limite no Cloudflare exigem verificação própria.
 
 O Nginx 1.30.4 descartável passou no `nginx -t` e no teste HTTP local encadeado do gateway ao web. Com a configuração anterior, as três variantes registraram os marcadores de query, Referer e assinatura. Com a correção, cada gateway retornou quatro HTTP 200 e registrou quatro IDs de requisição, e o web registrou os oito. Nenhum marcador protegido entrou nos access logs. Foram exercitadas recuperação, ativação, uma rota de assinatura e a configuração Turnstile. Os templates foram executados em loopback, com upstream e página SPA fictícios. [Nginx 1.30.4](https://nginx.org/download/)
 
-No servidor de staging, validar os contêineres temporários com `nginx -t`, recriar o web com a imagem atualizada e recriar explicitamente o gateway para aplicar o arquivo montado do checkout novo. Depois testar `make staging-smoke` e executar o coletor. O check do gateway que já está rodando pode ler a configuração do mount anterior.
+Depois da atualização com as correções `6d7161b` no backend e `f3f8f6d` no frontend, o operador reportou o smoke aprovado e o seguinte resultado.
+
+```text
+/reset-password HTTP/1.1 200
+/verify-email HTTP/1.1 200
+rubrica-staging-gateway-1 query=0 referer=0 trace=2
+rubrica-staging-web-1 query=0 referer=0 trace=2
+```
+
+**LOG-50 corrigido e revalidado nos access logs de staging.** O `trace=2` confirma que cada proxy registrou ambas as requisições. Query e Referer ficaram fora das duas saídas verificadas.
+
+### IP no caminho da borda em staging
+
+No navegador autenticado via Cloudflare Access, o operador consultou `/auth/turnstile/config` e obteve HTTP 200. A comparação entre `/cdn-cgi/trace` e o access log do web, correlacionada pelo ID `0bfa4584faaf783b7f1a5317f947c207`, retornou `IP confere=sim`. O IP não foi registrado neste relatório. Em uma verificação separada, a conta de teste entrou e abriu o painel normalmente com a regra ativa. A comprovação do bloqueio e a revisão de acesso direto ao proxy seguem pendentes.
 
 ## Execução e resultados das suítes
 
@@ -207,9 +220,17 @@ No servidor de staging, validar os contêineres temporários com `nginx -t`, rec
 ## Totais e arquivos
 
 - **Triagem dos 50 originais.** 30 prioritários, 3 secundários, 8 adaptados, 4 cobertos, 3 não aplicáveis, 0 adiados e 2 bloqueados.
-- **Status dos 50 originais.** 31 aprovados por evidência, 8 corrigidos e revalidados, 4 cobertos e revalidados, 3 não aplicáveis, 2 bloqueados, 1 dependente de validação humana e 1 vulnerabilidade encontrada de configuração. LOG-51 e LOG-52 são adicionais.
+- **Status dos 50 originais.** 31 aprovados por evidência, 9 corrigidos e revalidados, 4 cobertos e revalidados, 3 não aplicáveis, 2 bloqueados e 1 dependente de validação humana. LOG-51 e LOG-52 são adicionais.
 - **Implementação.** `apps/auth_api/src/auth_api/bootstrap/app.py`, `infrastructure/security.py`, `modules/accounts/account_schema.py`, `modules/accounts/account_service.py`, `modules/sessions/session_service.py`, `modules/users/passwords.py` e `modules/users/user_schema.py`, todos a partir de `apps/auth_api/src/auth_api`.
 - **Regressões.** `tests/test_auth_qa_integration.py`, `tests/test_auth_session_security.py`, `makefile` e `rubrica-front/src/app/pages/login-page.component.spec.ts`.
 - **Relatório.** `docs/auth-qa-critical.md` e referência no plano crítico. As duas árvores permanecem locais, sem commit, push ou deploy.
 
 O Redis executa os comandos de sessão juntos após EXEC. O teste injeta a falha antes de EXEC e verifica o estado real, sem afirmar recuperação para falhas de armazenamento ou de persistência posteriores. [Transações Redis](https://redis.io/docs/latest/develop/using-commands/transactions/)
+
+## Retomada após a revisão de armazenamento
+
+O operador confirmou login e abertura do painel em staging com a regra da borda ativa. A correlação de IP entre Cloudflare e web passou. A coleta em gateway e web registrou `query=0 referer=0 trace=2` para as duas rotas sensíveis. A pedido do operador, a revisão segue agora para R2 e os itens abaixo ficam para uma rodada posterior.
+
+- **LOG-13 e LOG-39.** Obter evidência da aplicação do limite na borda para login e recuperação. Usar os eventos já disponíveis no Cloudflare ou um ensaio autorizado e controlado.
+- **LOG-14.** Revisar o alcance direto dos proxies e as faixas confiáveis da configuração em execução.
+- **LOG-52.** Validar a renovação com duas abas reais e resposta atrasada. Se houver logout, decidir como tratar a concorrência.

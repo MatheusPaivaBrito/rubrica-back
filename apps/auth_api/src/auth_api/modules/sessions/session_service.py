@@ -39,7 +39,8 @@ redis.call('EXPIRE', KEYS[6], ARGV[3])
 return 1
 """
 
-_LOGIN_ATTEMPT_SCRIPT = """
+_INCREMENT_ATTEMPT_SCRIPT = """
+if KEYS[2] and redis.call('EXISTS', KEYS[2]) == 0 then return 0 end
 local attempts = redis.call('INCR', KEYS[1])
 if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return attempts
@@ -59,7 +60,7 @@ class SessionService:
     def login(self, payload: LoginRequest) -> LoginResponse | MfaChallengeResponse | None:
         normalized_email = payload.email.strip().lower()
         rate_key = self._token_key("login-attempts", normalized_email)
-        attempts = self._redis.eval(_LOGIN_ATTEMPT_SCRIPT, 1, rate_key, 300)
+        attempts = self._redis.eval(_INCREMENT_ATTEMPT_SCRIPT, 1, rate_key, 300)
         if attempts > 10:
             return None
         with SessionLocal() as database:
@@ -79,14 +80,17 @@ class SessionService:
     def complete_mfa_challenge(self, ticket: str, code: str) -> LoginResponse | None:
         challenge_key = self._token_key("mfa", ticket)
         attempt_key = self._token_key("mfa-attempts", ticket)
-        attempts = self._redis.incr(attempt_key)
-        if attempts == 1:
-            self._redis.expire(attempt_key, settings.AUTH_MFA_CHALLENGE_TTL_SECONDS)
-        if attempts > 5:
-            self._redis.delete(challenge_key, attempt_key)
-            return None
         raw_user_id = self._redis.get(challenge_key)
         if not raw_user_id:
+            return None
+        attempts = self._redis.eval(
+            _INCREMENT_ATTEMPT_SCRIPT, 2, attempt_key, challenge_key,
+            settings.AUTH_MFA_CHALLENGE_TTL_SECONDS,
+        )
+        if attempts == 0:
+            return None
+        if attempts > 5:
+            self._redis.delete(challenge_key, attempt_key)
             return None
         with SessionLocal.begin() as database:
             user = database.scalar(
@@ -96,14 +100,19 @@ class SessionService:
             )
             if not self._can_authenticate(user) or not user.mfa_enabled:
                 return None
+            if self._redis.get(challenge_key) != raw_user_id:
+                return None
             if not mfa_service.verify_user_code(database, user, code):
                 mfa_service.audit(database, user, "mfa.challenge_failed")
                 if attempts >= 5:
                     self._redis.delete(challenge_key, attempt_key)
                 return None
+            if self._redis.getdel(challenge_key) != raw_user_id:
+                database.rollback()
+                return None
+            self._redis.delete(attempt_key)
             mfa_service.audit(database, user, "mfa.challenge_succeeded")
-            self._redis.delete(challenge_key, attempt_key)
-            return self._create_session(user)
+        return self._create_session(user)
 
     def refresh(self, refresh_token: str) -> LoginResponse | None:
         state = self._state_for_token("refresh", refresh_token)
@@ -180,9 +189,7 @@ class SessionService:
     ) -> bool:
         digest = sha256(subject.lower().encode("utf-8")).hexdigest()
         key = f"{settings.AUTH_REDIS_KEY_PREFIX}:mfa-rate:{operation}:{digest}"
-        attempts = self._redis.incr(key)
-        if attempts == 1:
-            self._redis.expire(key, ttl_seconds)
+        attempts = self._redis.eval(_INCREMENT_ATTEMPT_SCRIPT, 1, key, ttl_seconds)
         return attempts <= limit
 
     def ui_context(self, token: str) -> UiContextResponse | None:

@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 from io import BytesIO
+from math import isfinite
 from pathlib import PurePath
 from typing import Any
+from unicodedata import category
 
 from pypdf import PdfReader
-from pypdf.errors import PdfReadError
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
+from pypdf.errors import PyPdfError
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject
 
 from core_api.infrastructure.settings import settings
 from core_api.modules.signature_request.workflow_service import WorkflowError
 
 
+_MAX_PDF_OBJECTS = 100_000
+
 _ACTIVE_PDF_KEYS = {
     "/AA",
+    "/AF",
+    "/EF",
     "/EmbeddedFile",
     "/EmbeddedFiles",
     "/ImportData",
@@ -27,6 +33,23 @@ _ACTIVE_PDF_KEYS = {
 }
 
 
+_ACTIVE_PDF_NAMES = {
+    "/3D",
+    "/FileAttachment",
+    "/GoToE",
+    "/GoToR",
+    "/ImportData",
+    "/JavaScript",
+    "/Launch",
+    "/Movie",
+    "/Rendition",
+    "/RichMedia",
+    "/Screen",
+    "/Sound",
+    "/SubmitForm",
+}
+
+
 def validate_pdf_upload(content: bytes, *, filename: str, content_type: str) -> None:
     """Reject disguised, malformed, encrypted, or active PDFs before storage."""
     if not content:
@@ -35,9 +58,14 @@ def validate_pdf_upload(content: bytes, *, filename: str, content_type: str) -> 
         raise WorkflowError("Document exceeds the allowed size", 413)
     if content_type.split(";", 1)[0].strip().lower() != "application/pdf":
         raise WorkflowError("Only PDF documents are accepted", 415)
-    if PurePath(filename).name != filename or "\\" in filename or not filename.lower().endswith(".pdf") or any(ord(char) < 32 for char in filename):
+    if (
+        PurePath(filename).name != filename
+        or "\\" in filename
+        or not filename.lower().endswith(".pdf")
+        or any(category(char) == "Cc" for char in filename)
+    ):
         raise WorkflowError("Invalid PDF filename")
-    if not content.startswith(b"%PDF-") or b"%%EOF" not in content[-2048:]:
+    if not content.startswith(b"%PDF-") or not content[-2048:].rstrip(b"\x00\t\n\f\r ").endswith(b"%%EOF"):
         raise WorkflowError("File content is not a PDF", 415)
 
     try:
@@ -46,19 +74,46 @@ def validate_pdf_upload(content: bytes, *, filename: str, content_type: str) -> 
             raise WorkflowError(
                 "Encrypted PDFs are not supported", code="pdf_encrypted"
             )
-        page_count = len(reader.pages)
-        if page_count < 1 or page_count > settings.DOCUMENT_MAX_PAGES:
-            raise WorkflowError("PDF page count is outside the allowed range")
+        _validate_page_tree(reader.root_object["/Pages"], settings.DOCUMENT_MAX_PAGES)
         for page in reader.pages:
-            if float(page.mediabox.width) <= 0 or float(page.mediabox.height) <= 0:
+            dimensions = float(page.mediabox.width), float(page.mediabox.height)
+            if not all(isfinite(value) and value > 0 for value in dimensions):
                 raise WorkflowError("PDF contains an invalid page")
         _reject_active_content(reader.trailer)
     except WorkflowError:
         raise
-    except (PdfReadError, ValueError, TypeError, RecursionError, KeyError, AssertionError) as exc:
+    except (PyPdfError, ValueError, TypeError, OverflowError, RecursionError, KeyError, AssertionError):
         raise WorkflowError(
             "PDF is malformed or unsupported", code="pdf_requires_flattening"
-        ) from exc
+        ) from None
+
+
+def _validate_page_tree(root: Any, maximum_pages: int) -> None:
+    """Bound the actual page tree before pypdf materializes page views."""
+    pending = [root]
+    visited = set()
+    pages = 0
+    while pending:
+        node = pending.pop().get_object()
+        if not isinstance(node, DictionaryObject) or id(node) in visited:
+            raise WorkflowError("PDF contains an invalid page tree", code="pdf_requires_flattening")
+        visited.add(id(node))
+        node_type = node["/Type"] if "/Type" in node else "/Pages" if "/Kids" in node else "/Page"
+        if node_type == "/Pages":
+            children = node["/Kids"]
+            if not isinstance(children, ArrayObject):
+                raise WorkflowError("PDF contains an invalid page tree", code="pdf_requires_flattening")
+            if len(visited) + len(pending) + len(children) > _MAX_PDF_OBJECTS:
+                raise WorkflowError("PDF structure is too complex", code="pdf_requires_flattening")
+            pending.extend(children)
+        elif node_type == "/Page":
+            pages += 1
+            if pages > maximum_pages:
+                raise WorkflowError("PDF page count is outside the allowed range")
+        else:
+            raise WorkflowError("PDF contains an invalid page tree", code="pdf_requires_flattening")
+    if not pages:
+        raise WorkflowError("PDF page count is outside the allowed range")
 
 
 def _reject_active_content(root: Any) -> None:
@@ -68,7 +123,7 @@ def _reject_active_content(root: Any) -> None:
     while pending:
         value = pending.pop()
         inspected += 1
-        if inspected > 100_000:
+        if inspected > _MAX_PDF_OBJECTS:
             raise WorkflowError(
                 "PDF structure is too complex", code="pdf_requires_flattening"
             )
@@ -79,13 +134,14 @@ def _reject_active_content(root: Any) -> None:
             visited.add(identity)
             try:
                 pending.append(value.get_object())
-            except Exception as exc:
+            except (PyPdfError, ValueError, TypeError, OverflowError, RecursionError, KeyError, AssertionError):
                 raise WorkflowError(
                     "PDF contains an invalid object", code="pdf_requires_flattening"
-                ) from exc
+                ) from None
         elif isinstance(value, DictionaryObject):
             for key, child in value.items():
-                if str(key) in _ACTIVE_PDF_KEYS:
+                kind = child.get_object() if key in {"/S", "/Subtype", "/Type"} else None
+                if key in _ACTIVE_PDF_KEYS or isinstance(kind, NameObject) and kind in _ACTIVE_PDF_NAMES:
                     raise WorkflowError(
                         "PDF contains active or embedded content",
                         code="pdf_requires_flattening",

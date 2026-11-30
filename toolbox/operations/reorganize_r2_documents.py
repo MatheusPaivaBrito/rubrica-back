@@ -51,6 +51,10 @@ def main() -> None:
     if args.delete_source and not args.apply:
         parser.error("--delete-source requires --apply")
 
+    source_prefix = args.source_prefix.strip("/")
+    if args.delete_source and (not source_prefix or source_prefix.split("/", 1)[0] == "tenants"):
+        parser.error("Source cleanup must use a prefix outside the destination namespace")
+
     configured_storage = configured_document_storage(settings)
     if not isinstance(configured_storage, R2DocumentStorage):
         raise SystemExit("DOCUMENT_STORAGE_PROVIDER must be r2")
@@ -59,7 +63,7 @@ def main() -> None:
         access_key_id=settings.R2_DOCUMENTS_ACCESS_KEY_ID,
         secret_access_key=settings.R2_DOCUMENTS_SECRET_ACCESS_KEY,
         bucket=settings.R2_DOCUMENTS_BUCKET,
-        prefix=args.source_prefix,
+        prefix=source_prefix,
         encryption_key=settings.DOCUMENT_STORAGE_ENCRYPTION_KEY,
         allow_legacy_plaintext=settings.DOCUMENT_STORAGE_ALLOW_LEGACY_PLAINTEXT,
     )
