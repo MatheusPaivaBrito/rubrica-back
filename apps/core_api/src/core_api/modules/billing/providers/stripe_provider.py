@@ -31,7 +31,11 @@ def _retrieve_catalog_price(price_id: str, _cache_window: int) -> Mapping[str, A
         http_client=stripe.RequestsClient(timeout=2),
         max_network_retries=0,
     )
-    return client.v1.prices.retrieve(price_id)
+    started = perf_counter()
+    try:
+        return client.v1.prices.retrieve(price_id)
+    finally:
+        logger.info("Stripe catalog lookup elapsed_ms=%.1f", (perf_counter() - started) * 1000)
 
 
 class StripeBillingProvider:
@@ -199,12 +203,15 @@ class StripeBillingProvider:
         return ProviderSession(url=str(portal.url))
 
     def retrieve_subscription(self, subscription_id: str) -> Mapping[str, Any]:
+        started = perf_counter()
         try:
             return stripe.Subscription.retrieve(subscription_id)
         except Exception as exc:
             raise BillingProviderError(
                 "Stripe subscription could not be synchronized"
             ) from exc
+        finally:
+            logger.info("Stripe subscription lookup elapsed_ms=%.1f", (perf_counter() - started) * 1000)
 
     def update_subscription_seats(
         self,
