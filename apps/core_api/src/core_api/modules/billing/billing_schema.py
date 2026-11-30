@@ -6,6 +6,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 
+class BillingPlanPriceRead(BaseModel):
+    product_code: str
+    billing_interval: Literal["month", "year"]
+    currency: str
+    unit_amount: int
+
+
 class BillingAccountRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

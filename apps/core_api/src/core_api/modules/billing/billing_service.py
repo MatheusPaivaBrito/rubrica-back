@@ -5,6 +5,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
+import stripe
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -18,6 +19,7 @@ from core_api.modules.billing.billing_entity import (
 )
 from core_api.modules.billing.billing_schema import (
     BillingAccountRead,
+    BillingPlanPriceRead,
     BillingCheckoutRead,
     BillingPortalRead,
     BillingPaymentRead,
@@ -43,6 +45,7 @@ from core_api.modules.billing.plan_catalog import (
     normalized_seats,
 )
 from core_api.modules.billing.providers import billing_provider
+from core_api.modules.billing.providers.stripe_provider import StripeBillingProvider
 from core_api.modules.billing.providers.protocol import (
     BillingProvider,
     BillingProviderError,
@@ -96,6 +99,37 @@ class BillingService:
 
     def account(self, tenant_id: UUID, subject: str) -> BillingAccountRead:
         return self._account(tenant_id, subject, {"admin", "auditor"})
+
+    def plan_prices(self, tenant_id: UUID, subject: str) -> list[BillingPlanPriceRead]:
+        with SessionLocal() as database:
+            tenant_service.require_role(database, tenant_id, subject, {"admin"}, allow_over_limit=True)
+            tenant = database.get(TenantEntity, tenant_id)
+            country = (tenant.country_code or "").strip() if tenant else ""
+        if not country or settings.BILLING_PROVIDER != "stripe" or not settings.STRIPE_SECRET_KEY:
+            return []
+
+        currency = billing_currency_for_country(country)
+        provider = StripeBillingProvider()
+        prices = []
+        for product_code in self.PLAN_FILE_LIMITS:
+            for interval in ("month", "year"):
+                try:
+                    price_id = self._price_for_currency(currency, product_code, interval)
+                    price = provider.catalog_price(price_id)
+                except (WorkflowError, stripe.StripeError):
+                    continue
+                recurring = price.get("recurring") or {}
+                amount = price.get("unit_amount")
+                if (
+                    price.get("active") and price.get("currency") == currency.lower()
+                    and type(amount) is int and amount >= 0
+                    and recurring.get("interval") == interval and recurring.get("interval_count") == 1
+                ):
+                    prices.append(BillingPlanPriceRead(
+                        product_code=product_code, billing_interval=interval,
+                        currency=currency, unit_amount=amount,
+                    ))
+        return prices
 
     def initialize(self, tenant_id: UUID, subject: str) -> BillingAccountRead:
         return self._account(tenant_id, subject, {"admin"})

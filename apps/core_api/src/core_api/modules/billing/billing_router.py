@@ -4,6 +4,7 @@ from uuid import UUID
 from core_api.infrastructure.auth_context import AuthContext, require_permission
 from core_api.modules.billing.billing_schema import (
     BillingAccountRead,
+    BillingPlanPriceRead,
     BillingCheckoutRead,
     BillingCheckoutCreate,
     BillingPortalRead,
@@ -27,6 +28,14 @@ async def list_payments(
     context: AuthContext = Depends(require_permission("documents:read")),
 ) -> list[BillingPaymentRead]:
     return billing_service.payments(tenant_id, context.subject)
+
+
+@router.get("/tenants/{tenant_id}/plan-prices", response_model=list[BillingPlanPriceRead])
+def list_plan_prices(
+    tenant_id: UUID,
+    context: AuthContext = Depends(require_permission("documents:read")),
+) -> list[BillingPlanPriceRead]:
+    return billing_service.plan_prices(tenant_id, context.subject)
 
 
 @router.get("/tenants/{tenant_id}/account", response_model=BillingAccountRead)

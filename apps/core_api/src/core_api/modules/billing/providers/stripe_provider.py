@@ -1,7 +1,9 @@
 import json
 import logging
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import Any, Mapping
 
 import stripe
@@ -22,11 +24,25 @@ from core_api.modules.billing.providers.protocol import (
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=128)
+def _retrieve_catalog_price(price_id: str, _cache_window: int) -> Mapping[str, Any]:
+    client = stripe.StripeClient(
+        settings.STRIPE_SECRET_KEY,
+        http_client=stripe.RequestsClient(timeout=2),
+        max_network_retries=0,
+    )
+    return client.v1.prices.retrieve(price_id)
+
+
 class StripeBillingProvider:
     def __init__(self) -> None:
         if not settings.STRIPE_SECRET_KEY:
             raise BillingProviderError("Stripe is not configured")
         stripe.api_key = settings.STRIPE_SECRET_KEY
+
+    def catalog_price(self, price_id: str) -> Mapping[str, Any]:
+        return _retrieve_catalog_price(price_id, int(monotonic() // 60))
+
 
     def create_customer(
         self,
