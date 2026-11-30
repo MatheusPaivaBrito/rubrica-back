@@ -31,7 +31,15 @@ from shared_kernel.time.datetime_service import DateTimeService
 
 
 from toolbox.seeds.lifetime_account import change_lifetime_access
-from toolbox.seeds.local_accounts_catalog import ACCOUNTS, LIFETIME, PROFESSIONAL, STAGING_ACCOUNTS, TEAM
+from toolbox.seeds.local_accounts_catalog import (
+    ACCOUNTS,
+    LIFETIME,
+    PROFESSIONAL,
+    STAGING_ACCOUNTS,
+    STAGING_CHECKOUT_ACCOUNTS,
+    STAGING_CHECKOUT_MARKETS,
+    TEAM,
+)
 
 
 def require_test_environment() -> str:
@@ -101,7 +109,8 @@ def _auth_users(password: str, accounts=ACCOUNTS) -> dict[str, UUID]:
             user.mfa_secret_ciphertext = None
             user.mfa_pending_secret_ciphertext = None
             user.mfa_last_used_step = None
-            user.preferred_locale = "pt-BR"
+            country, _, locale = STAGING_CHECKOUT_MARKETS.get(email, ("BR", "BRL", "pt-BR"))
+            user.preferred_locale = locale
             role = database.scalar(
                 select(UserRoleEntity).where(
                     UserRoleEntity.user_id == user.id,
@@ -110,20 +119,34 @@ def _auth_users(password: str, accounts=ACCOUNTS) -> dict[str, UUID]:
             )
             if role is None:
                 database.add(UserRoleEntity(user_id=user.id, role="signature_admin"))
-            _ensure_test_cpf(database, user, index)
+            if country == "BR":
+                _ensure_test_cpf(database, user, 10_000 if email in STAGING_CHECKOUT_MARKETS else index)
+            elif database.scalar(select(UserIdentifierEntity.id).where(
+                UserIdentifierEntity.user_id == user.id,
+                UserIdentifierEntity.issuing_country == country,
+                UserIdentifierEntity.identifier_type == "PASSPORT",
+            )) is None:
+                add_identifier(
+                    database,
+                    user_id=user.id,
+                    issuing_country=country,
+                    identifier_type="PASSPORT",
+                    value=f"RUBRICAQA{country}01",
+                )
             result[email] = user.id
     return result
 
 
-def _personal_tenants(users: dict[str, UUID]) -> None:
-    for email, name in ACCOUNTS[:2]:
+def _personal_tenants(users: dict[str, UUID], accounts=ACCOUNTS[:2]) -> None:
+    for email, name in accounts:
+        country, _, locale = STAGING_CHECKOUT_MARKETS.get(email, ("BR", "BRL", "pt-BR"))
         tenant_service.provision_owner(
             TenantProvision(
                 owner_user_id=users[email],
                 owner_email=email,
                 name=name,
-                default_locale="pt-BR",
-                country_code="BR",
+                default_locale=locale,
+                country_code=country,
             )
         )
 
@@ -364,7 +387,9 @@ def main() -> None:
     password = os.getenv("LOCAL_TEST_ACCOUNT_PASSWORD", "RubricaLocal123!")
     if len(password) < 12:
         raise ValueError("LOCAL_TEST_ACCOUNT_PASSWORD must contain at least 12 characters")
-    accounts = (*ACCOUNTS, *STAGING_ACCOUNTS) if environment == "staging" else ACCOUNTS
+    accounts = ACCOUNTS
+    if environment == "staging":
+        accounts = (*accounts, *STAGING_ACCOUNTS, *STAGING_CHECKOUT_ACCOUNTS)
     users = _auth_users(password, accounts)
     _personal_tenants(users)
     _essential_plan(users)
@@ -377,6 +402,7 @@ def main() -> None:
         from toolbox.seeds.staging_workspace_scenarios import seed_scenarios
 
         seed_scenarios(users)
+        _personal_tenants(users, STAGING_CHECKOUT_ACCOUNTS)
     print(
         f"[ok] {len(accounts)} {environment} test accounts are ready "
         "(free, essential, professional 3, team 6, lifetime 3)"

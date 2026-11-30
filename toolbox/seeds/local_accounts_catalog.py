@@ -59,3 +59,17 @@ def staging_email(key: str) -> str:
 
 
 STAGING_ACCOUNTS = tuple((staging_email(key), name) for key, name in STAGING_SCENARIOS)
+
+
+# One disposable personal checkout per supported billing currency.
+STAGING_CHECKOUT_MARKETS = {
+    staging_email("checkout-br"): ("BR", "BRL", "pt-BR"),
+    staging_email("checkout-us"): ("US", "USD", "en"),
+    staging_email("checkout-pt"): ("PT", "EUR", "pt-BR"),
+    staging_email("checkout-jp"): ("JP", "JPY", "ja-JP"),
+}
+
+STAGING_CHECKOUT_ACCOUNTS = tuple(
+    (email, f"Checkout de teste · {country} · {currency}")
+    for email, (country, currency, _) in STAGING_CHECKOUT_MARKETS.items()
+)

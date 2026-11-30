@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 from shutil import copyfile
 
-from toolbox.seeds.local_accounts_catalog import ACCOUNTS, LIFETIME, PROFESSIONAL, STAGING_ACCOUNTS, TEAM
+from toolbox.seeds.local_accounts_catalog import (
+    ACCOUNTS, LIFETIME, PROFESSIONAL, STAGING_ACCOUNTS, STAGING_CHECKOUT_ACCOUNTS, TEAM,
+)
 from toolbox.seeds.scenario_pdf import scenario_pdf
 
 
@@ -45,7 +47,9 @@ def main() -> None:
     account_title = "Contas de staging" if environment == "staging" else "Contas de desenvolvimento"
     raw_password = os.getenv("LOCAL_TEST_ACCOUNT_PASSWORD", "RubricaLocal123!")
     password = html.escape(raw_password)
-    count = len(ACCOUNTS) + (len(STAGING_ACCOUNTS) if environment == "staging" else 0)
+    count = len(ACCOUNTS)
+    if environment == "staging":
+        count += len(STAGING_ACCOUNTS) + len(STAGING_CHECKOUT_ACCOUNTS)
     lines = [
         '<section class="accounts-hero">',
         f'<span class="eyebrow">{environment_label}</span>',
@@ -101,6 +105,7 @@ def main() -> None:
             ("Identidades e assinatura", STAGING_ACCOUNTS[19:20]),
             ("Exportação e encerramento", (*STAGING_ACCOUNTS[20:22], STAGING_ACCOUNTS[25])),
             ("Checkout, upgrade e virada de ciclo", STAGING_ACCOUNTS[22:25]),
+            ("Checkout por país e moeda", STAGING_CHECKOUT_ACCOUNTS),
         )
         for title, accounts in groups:
             lines += ["", f"### {title}", '<section class="plan-card"><div class="account-list">']

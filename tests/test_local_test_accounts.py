@@ -1,6 +1,6 @@
 """Local fixtures must be isolated and safe to rerun during billing tests."""
 import pytest
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import MetaData, create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from toolbox.seeds import local_test_accounts as seed
@@ -98,3 +98,48 @@ def test_seed_preserves_downgrade_and_membership_state(monkeypatch):
         assert db.get(seed.TenantMemberEntity, member_id).status == "suspended"
         assert db.get(seed.TenantEntity, legacy_id).deleted_at is not None
         assert db.scalar(select(func.count()).select_from(seed.TenantEntity).where(seed.TenantEntity.deleted_at.is_(None))) == 5
+
+
+def test_staging_checkout_accounts_have_distinct_markets_and_are_safe_to_reseed(monkeypatch):
+    auth_engine = create_engine("sqlite://")
+    core_engine = create_engine("sqlite://")
+    for entity in (seed.UserEntity, seed.UserRoleEntity):
+        entity.__table__.create(auth_engine)
+    # The fixture exercises seeding logic, while PostgreSQL owns the regex constraint.
+    metadata = MetaData()
+    seed.UserEntity.__table__.to_metadata(metadata)
+    identifiers = seed.UserIdentifierEntity.__table__.to_metadata(metadata)
+    country_check = next(
+        constraint for constraint in identifiers.constraints
+        if constraint.name == "ck_user_identifier_country_code"
+    )
+    identifiers.constraints.remove(country_check)
+    identifiers.create(auth_engine)
+    for entity in (seed.TenantEntity, seed.TenantMemberEntity, seed.BillingAccountEntity):
+        entity.__table__.create(core_engine)
+    auth = sessionmaker(auth_engine, expire_on_commit=False)
+    core = sessionmaker(core_engine, expire_on_commit=False)
+    monkeypatch.setattr(seed, "AuthSessionLocal", auth)
+    monkeypatch.setattr(tenant_module, "SessionLocal", core)
+    monkeypatch.setattr(seed, "hash_password", lambda _: "synthetic-test-hash")
+
+    accounts = seed.STAGING_CHECKOUT_ACCOUNTS
+    users = seed._auth_users("fixture-password", accounts)
+    seed._personal_tenants(users, accounts)
+    assert seed._auth_users("fixture-password", accounts) == users
+    seed._personal_tenants(users, accounts)
+
+    with auth() as db:
+        assert db.scalar(select(func.count()).select_from(seed.UserIdentifierEntity)) == 4
+        for email, (country, _, locale) in seed.STAGING_CHECKOUT_MARKETS.items():
+            user = db.get(seed.UserEntity, users[email])
+            identifier = db.scalar(select(seed.UserIdentifierEntity).where(
+                seed.UserIdentifierEntity.user_id == user.id,
+            ))
+            assert user.preferred_locale == locale
+            assert identifier.issuing_country == country
+            assert identifier.identifier_type == ("BR_CPF" if country == "BR" else "PASSPORT")
+    with core() as db:
+        markets = set(db.execute(select(seed.TenantEntity.country_code, seed.TenantEntity.currency)))
+        assert markets == {("BR", "BRL"), ("US", "USD"), ("PT", "EUR"), ("JP", "JPY")}
+        assert db.scalar(select(func.count()).select_from(seed.TenantEntity)) == 4
