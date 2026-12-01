@@ -1,7 +1,7 @@
 from ipaddress import ip_address
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from starlette.concurrency import run_in_threadpool
 
 from core_api.infrastructure.auth_context import AuthContext, authenticated_context, require_permission
@@ -17,14 +17,18 @@ from core_api.modules.signature_request.workflow_schema import (
     SignatureRequestRead,
     SignatureEvidenceRead,
     SignerCreate,
+    SelfSignerCreate,
     SignerContactRead,
     SigningLinkRead,
     SignerRead,
     SignerRepresentativeRead,
     SignerSignatureModeUpdate,
     SigningRead,
+    StampCapabilitiesRead,
     StampConfiguration,
     StampCustomization,
+    WorkspaceStampIdentityRead,
+    WorkspaceStampLogoUpdate,
 )
 from core_api.modules.signature_request.database_workflow_service import database_workflow_service as workflow_service
 from core_api.modules.signature_request.notification_client import SignatureInvitationDeliveryError
@@ -35,7 +39,7 @@ router = APIRouter()
 
 
 @router.get("/tenants/{tenant_id}/signer-contacts", response_model=list[SignerContactRead], tags=["signature requests - query"])
-async def list_signer_contacts(tenant_id: UUID, q: str = "", context: AuthContext = Depends(require_permission("signature_requests:read"))) -> list[SignerContactRead]:
+def list_signer_contacts(tenant_id: UUID, q: str = Query(default="", max_length=254), context: AuthContext = Depends(require_permission("signature_requests:read"))) -> list[SignerContactRead]:
     return workflow_service.list_signer_contacts(tenant_id, context.subject, q)
 
 
@@ -87,7 +91,19 @@ def list_signer_representatives(
 
 @router.post("/signature-requests/{request_id}/signers", response_model=SignerRead, status_code=status.HTTP_201_CREATED, tags=["signature requests - command"])
 def add_signer(request_id: UUID, payload: SignerCreate, context: AuthContext = Depends(require_permission("signature_requests:write"))) -> SignerRead:
-    signer = workflow_service.add_signer(request_id, payload, context.subject)
+    return _signer_with_identity(workflow_service.add_signer(request_id, payload, context.subject))
+
+
+@router.post("/signature-requests/{request_id}/signers/self", response_model=SignerRead, status_code=status.HTTP_201_CREATED)
+def add_self_signer(
+    request_id: UUID,
+    payload: SelfSignerCreate,
+    context: AuthContext = Depends(require_permission("signature_requests:write")),
+) -> SignerRead:
+    return _signer_with_identity(workflow_service.add_self_signer(request_id, context.subject, payload.preferred_locale))
+
+
+def _signer_with_identity(signer: SignerRead) -> SignerRead:
     summary = identity_summary(signer.email)
     return signer.model_copy(update={
         "identity_account_status": summary.account_status,
@@ -108,6 +124,14 @@ async def update_signer_signature_mode(request_id: UUID, signer_id: UUID, payloa
     return workflow_service.update_signer_signature_mode(str(request_id), str(signer_id), context.subject, payload.signature_mode)
 
 
+@router.get("/signature-requests/{request_id}/stamp-capabilities", response_model=StampCapabilitiesRead, tags=["signature requests - query"])
+def stamp_capabilities(
+    request_id: UUID,
+    context: AuthContext = Depends(require_permission("signature_requests:write")),
+) -> StampCapabilitiesRead:
+    return workflow_service.stamp_capabilities(str(request_id), context.subject)
+
+
 @router.get("/signature-requests/{request_id}/stamp-configuration", response_model=StampConfiguration, tags=["signature requests - query"])
 async def stamp_configuration(request_id: UUID, context: AuthContext = Depends(require_permission("signature_requests:read"))) -> StampConfiguration:
     return workflow_service.stamp_configuration(request_id, context.subject)
@@ -116,6 +140,30 @@ async def stamp_configuration(request_id: UUID, context: AuthContext = Depends(r
 @router.put("/signature-requests/{request_id}/stamp-configuration", response_model=StampConfiguration, tags=["signature requests - command"])
 async def save_stamp_configuration(request_id: UUID, payload: StampConfiguration, context: AuthContext = Depends(require_permission("signature_requests:write"))) -> StampConfiguration:
     return workflow_service.save_stamp_configuration(request_id, context.subject, payload)
+
+
+@router.get("/tenants/{tenant_id}/stamp-identity", response_model=WorkspaceStampIdentityRead)
+def workspace_stamp_identity(
+    tenant_id: UUID, context: AuthContext = Depends(require_permission("documents:read")),
+) -> WorkspaceStampIdentityRead:
+    return workflow_service.workspace_stamp_identity(tenant_id, context.subject)
+
+
+@router.put("/tenants/{tenant_id}/stamp-identity/logo", response_model=WorkspaceStampIdentityRead)
+def update_workspace_stamp_logo(
+    tenant_id: UUID, payload: WorkspaceStampLogoUpdate,
+    context: AuthContext = Depends(require_permission("documents:read")),
+) -> WorkspaceStampIdentityRead:
+    return workflow_service.update_workspace_stamp_logo(tenant_id, context.subject, payload.logo_png_data_url, payload.expected_revision)
+
+
+@router.delete("/tenants/{tenant_id}/stamp-identity/logo", response_model=WorkspaceStampIdentityRead)
+def restore_workspace_stamp_identity(
+    tenant_id: UUID,
+    expected_revision: str = Query(pattern=r"^[0-9a-f]{64}$"),
+    context: AuthContext = Depends(require_permission("documents:read")),
+) -> WorkspaceStampIdentityRead:
+    return workflow_service.update_workspace_stamp_logo(tenant_id, context.subject, None, expected_revision)
 
 
 @router.get("/tenants/{tenant_id}/stamp-customization", response_model=StampCustomization | None, tags=["signature requests - query"])

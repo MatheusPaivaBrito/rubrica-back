@@ -3968,13 +3968,17 @@ def test_signer_picker_and_memory_respect_request_and_document_permissions(repre
     other_document = case.as_user(case.owner, case.workflow.create_document, case.payload, case.pdf)
     other_request = case.as_user(case.owner, _qa_create_signature_request, case, other_document)
     restricted_contact = "restricted@example.test"
-    case.add_signer(other_request.id, SignerCreate(name="Restricted", email=restricted_contact), case.owner)
+    case.add_signer(other_request.id, SignerCreate(name="Érica Restrita", email=restricted_contact), case.owner)
     for request_id, actor in ((case.request.id, case.foreign), (other_request.id, case.member)):
         with pytest.raises(WorkflowError) as denied:
             case.options(request_id, actor)
         assert denied.value.status_code == 403
     assert not case.contacts(case.member)
     assert [contact.email for contact in case.contacts(case.owner)] == [restricted_contact]
+    search = case.as_user(
+        case.owner, case.workflow.list_signer_contacts, case.tenant_id, case.owner, "erica",
+    )
+    assert [contact.email for contact in search] == [restricted_contact]
 
 
 def test_auth_signing_profiles_are_private_and_require_active_verified_accounts(monkeypatch):
@@ -4002,3 +4006,200 @@ def test_auth_signing_profiles_are_private_and_require_active_verified_accounts(
         }]
         oversized = {"user_ids": [str(ids[0])] * 101}
         assert http.post(path, json=oversized, headers=headers).status_code == 422
+
+
+def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representative_draft):
+    case = representative_draft
+    lookup = case.workflow.stamp_capabilities
+    assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
+        "placement": True, "branding": False, "manage_branding": False, "self_personal_signer": False,
+    }
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
+    assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
+        "placement": True, "branding": True, "manage_branding": False, "self_personal_signer": False,
+    }
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).stamp_access = "default"
+    assert not case.as_user(case.member, lookup, case.request.id, case.member).placement
+
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.foreign, lookup, case.request.id, case.foreign)
+    assert denied.value.status_code == 403
+
+    with SessionLocal.begin() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.current_product_code = "rubrica_base"
+        for member in db.scalars(select(TenantMemberEntity).where(
+            TenantMemberEntity.tenant_id == case.tenant_id,
+            TenantMemberEntity.auth_user_id != case.owner,
+        )):
+            member.status = "suspended"
+    assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
+        "placement": True, "branding": False, "manage_branding": False, "self_personal_signer": True,
+    }
+
+    with SessionLocal.begin() as db:
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.current_product_code = "rubrica_team"
+        db.scalar(select(SignatureRequestEntity).where(SignatureRequestEntity.id == case.request.id)).status = "open"
+    assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
+        "placement": False, "branding": False, "manage_branding": False, "self_personal_signer": False,
+    }
+
+
+def test_restricted_member_cannot_be_added_as_a_personal_signer(representative_draft):
+    case = representative_draft
+    for actor in (case.member, case.owner):
+        with pytest.raises(WorkflowError) as denied:
+            case.add_signer(case.request.id, SignerCreate(name="Different Name", email=case.member.upper()), actor)
+        assert denied.value.status_code == 403
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.member, case.workflow.add_self_signer, case.request.id, case.member, "pt-BR")
+    assert denied.value.status_code == 403
+
+    external = case.add_signer(
+        case.request.id, SignerCreate(name="Cliente", email="customer@example.test"), case.member,
+    )
+    assert external.participant_role == "external_signer"
+
+
+def test_self_signer_uses_registered_identity_and_prevents_duplicates(representative_draft):
+    case = representative_draft
+    assert case.as_user(case.owner, case.workflow.stamp_capabilities, case.request.id, case.owner).self_personal_signer
+    signer = case.as_user(case.owner, case.workflow.add_self_signer, case.request.id, case.owner, "pt-BR")
+    assert (signer.name, signer.email, signer.participant_role) == (
+        "Registered Representative", case.owner, "external_signer",
+    )
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.owner, case.workflow.add_self_signer, case.request.id, case.owner, "pt-BR")
+    assert denied.value.status_code == 409
+
+
+def test_branch_logo_delegation_preserves_scope_and_draft_snapshots(representative_draft):
+    from base64 import b64encode
+
+    from PIL import Image
+
+    from core_api.modules.signature_request.workflow_schema import StampCustomization
+    from toolbox.seeds.staging_workspace_scenarios import _fixture_cnpj
+
+    case = representative_draft
+
+    def logo(color):
+        buffer = BytesIO()
+        Image.new("RGBA", (2, 2), color).save(buffer, format="PNG")
+        return "data:image/png;base64," + b64encode(buffer.getvalue()).decode()
+
+    old_logo, branch_logo = logo("blue"), logo("red")
+    with SessionLocal.begin() as db:
+        branch = db.get(TenantEntity, case.foreign_id)
+        branch.kind, branch.legal_name = "business", "Regional QA"
+        branch.parent_workspace_id = case.tenant_id
+        branch.registration_country, branch.registration_type = "BR", "BR_CNPJ"
+        cnpj = _fixture_cnpj(case.foreign_id.int % 1_000_000)
+        branch.registration_value_encrypted, branch.registration_lookup_hmac, branch.registration_masked = protect_cnpj(cnpj)
+        root = db.get(TenantEntity, case.tenant_id)
+        root.stamp_customization = StampCustomization(show_logo=True, logo_png_data_url=old_logo).model_dump(mode="json")
+        auditor = _qa_membership(db, case.foreign_id, case.foreign)
+        auditor.role = "auditor"
+        auditor.edit_branch_logo = True
+        db.add(BillingAccountEntity(tenant_id=branch.id, status="active", current_product_code="rubrica_team"))
+
+    workflow = case.workflow
+    identity = case.as_user(case.foreign, workflow.workspace_stamp_identity, case.foreign_id, case.foreign)
+    assert identity.inherited and identity.can_edit and not identity.can_restore
+    assert identity.customization == StampCustomization(show_logo=True, logo_png_data_url=old_logo)
+    document = case.as_user(case.owner, workflow.create_document, case.payload.model_copy(update={
+        "organization_id": f"qa-{case.foreign_id}",
+    }), case.pdf)
+    first = case.as_user(case.owner, _qa_create_signature_request, case, document)
+    changed = case.as_user(case.foreign, workflow.update_workspace_stamp_logo, case.foreign_id, case.foreign, branch_logo, identity.revision)
+    assert not changed.inherited and changed.can_restore
+    assert changed.customization == StampCustomization(show_logo=True, logo_png_data_url=branch_logo)
+    second = case.as_user(case.owner, _qa_create_signature_request, case, document)
+    for request, expected in ((first, old_logo), (second, branch_logo)):
+        config = case.as_user(case.owner, workflow.stamp_configuration, request.id, case.owner)
+        assert config.customization == StampCustomization(show_logo=True, logo_png_data_url=expected)
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.foreign, workflow.update_workspace_stamp_logo, case.tenant_id, case.foreign, branch_logo, changed.revision)
+    assert denied.value.status_code == 403
+    with pytest.raises(WorkflowError) as stale:
+        case.as_user(case.foreign, workflow.update_workspace_stamp_logo, case.foreign_id, case.foreign, None, identity.revision)
+    assert stale.value.status_code == 409
+    restored = case.as_user(case.foreign, workflow.update_workspace_stamp_logo, case.foreign_id, case.foreign, None, changed.revision)
+    assert restored.inherited and restored.customization == identity.customization
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.foreign_id, case.foreign).edit_branch_logo = False
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.foreign, workflow.update_workspace_stamp_logo, case.foreign_id, case.foreign, branch_logo, restored.revision)
+    assert denied.value.status_code == 403
+
+
+def test_member_stamp_levels_are_enforced_at_save(representative_draft):
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    case = representative_draft
+    signer = case.add_signer(
+        case.request.id, SignerCreate(name="Cliente", email="customer@example.test"), case.member,
+    )
+    position = StampPosition(page=1, x=0.5, y=0.5, signer_id=signer.id, display_variant="full")
+    save = case.workflow.save_stamp_configuration
+
+    def set_level(level):
+        with SessionLocal.begin() as db:
+            _qa_membership(db, case.tenant_id, case.member).stamp_access = level
+
+    def save_as_member(payload):
+        return case.as_user(case.member, save, case.request.id, case.member, payload)
+
+    set_level("default")
+    with pytest.raises(WorkflowError) as denied:
+        save_as_member(StampConfiguration(placements=[position]))
+    assert denied.value.status_code == 403
+
+    set_level("placement")
+    assert save_as_member(StampConfiguration(placements=[position])).placements == [position]
+    with pytest.raises(WorkflowError) as denied:
+        save_as_member(StampConfiguration(placements=[position.model_copy(update={"display_variant": "drawn"})]))
+    assert denied.value.status_code == 403
+
+    set_level("configure")
+    customization = StampCustomization(template="business", require_drawn_signature=True)
+    assert save_as_member(StampConfiguration(
+        placements=[position], signer_customizations={signer.id: customization},
+    )).signer_customizations[signer.id] == customization
+    with pytest.raises(WorkflowError) as denied:
+        save_as_member(StampConfiguration(placements=[position], signer_customizations={
+            signer.id: customization.model_copy(update={"primary_color": "#550000"}),
+        }))
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("product", ["free", "rubrica_base"])
+def test_first_personal_draft_offers_self_signer_without_history(storage_workspaces, monkeypatch, product):
+    case = storage_workspaces
+    user_id = uuid4()
+    case.registered_users = {case.owner: user_id}
+    with SessionLocal.begin() as db:
+        member = _qa_membership(db, case.tenant_id, case.owner)
+        member.auth_user_uuid = user_id
+        _qa_membership(db, case.tenant_id, case.member).status = "suspended"
+        account = db.scalars(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).one()
+        account.status = "not_configured" if product == "free" else "active"
+        account.current_product_code = None if product == "free" else product
+
+    monkeypatch.setattr(
+        "core_api.modules.signature_request.database_workflow_service.resolve_signing_profiles",
+        lambda ids: {user_id: (case.owner, "Titular")} if user_id in ids else {},
+    )
+    document = _as_signer_workspace_user(case, case.owner, case.workflow.create_document, case.payload, case.pdf)
+    request = _as_signer_workspace_user(case, case.owner, _qa_create_signature_request, case, document)
+    options = _as_signer_workspace_user(
+        case, case.owner, case.workflow.stamp_capabilities, request.id, case.owner,
+    )
+    assert options.self_personal_signer
+    assert options.placement is (product == "rubrica_base")
+    assert not options.branding
+    signer = _as_signer_workspace_user(case, case.owner, case.workflow.add_self_signer, request.id, case.owner, "pt-BR")
+    assert signer.name == "Titular" and signer.email == case.owner

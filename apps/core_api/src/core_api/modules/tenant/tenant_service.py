@@ -694,6 +694,7 @@ class TenantService:
     def update_member_role(
         self, tenant_id: UUID, member_id: UUID, role: str, subject: str,
         *, scope: str | None = None, sign_company_only: bool | None = None,
+        stamp_access: str | None = None, edit_branch_logo: bool | None = None,
     ) -> TenantTeamRead:
         with SessionLocal.begin() as db:
             self._lock_team(db, tenant_id)
@@ -751,6 +752,22 @@ class TenantService:
                 )
             if scope is not None or sign_company_only is not None:
                 self._apply_member_document_scope(db, member, subject, scope, sign_company_only)
+            if stamp_access is not None or edit_branch_logo is not None:
+                tenant = db.get(TenantEntity, tenant_id)
+                if tenant is None or tenant.kind != "business":
+                    raise WorkflowError("Stamp permissions require a business workspace", 409)
+                if edit_branch_logo is not None and tenant.parent_workspace_id is None:
+                    raise WorkflowError("Logo editing can only be delegated for a branch", 409)
+                previous = {"stamp_access": member.stamp_access, "edit_branch_logo": member.edit_branch_logo}
+                if stamp_access is not None:
+                    member.stamp_access = stamp_access
+                if edit_branch_logo is not None:
+                    member.edit_branch_logo = edit_branch_logo
+                current = {"stamp_access": member.stamp_access, "edit_branch_logo": member.edit_branch_logo}
+                if previous != current:
+                    self._audit(db, tenant_id, subject, "tenant.member_stamp_permissions_updated", {
+                        "member_id": str(member.id), "previous": previous, "current": current,
+                    })
             db.flush()
             return self._team_read(db, tenant_id, actor)
 
@@ -809,6 +826,8 @@ class TenantService:
                     member.own_files_since = now
                     member.document_scope = "own"
                     member.sign_company_only = False
+                    member.stamp_access = "placement"
+                    member.edit_branch_logo = False
             self._audit(db, tenant_id, subject, "tenant.member_access_changed", {
                 "member_id": str(member.id), "action": action, "status": member.status,
             })

@@ -151,6 +151,7 @@ async def update_team_member_role(
     return tenant_service.update_member_role(
         tenant_id, member_id, payload.role, context.subject,
         scope=payload.document_scope, sign_company_only=payload.sign_company_only,
+        stamp_access=payload.stamp_access, edit_branch_logo=payload.edit_branch_logo,
     )
 
 @router.patch("/{tenant_id}/team/{member_id}/document-scope", response_model=TenantTeamRead)

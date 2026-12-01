@@ -142,6 +142,8 @@ class TenantMemberRead(BaseModel):
     joined_at: datetime | None = None
     document_scope: Literal["legacy", "own", "all", "since_joined"] = "own"
     sign_company_only: bool = False
+    stamp_access: Literal["default", "placement", "configure"] = "placement"
+    edit_branch_logo: bool = False
 
 
 class TenantProvision(BaseModel):
@@ -192,6 +194,8 @@ class TenantMemberRoleUpdate(BaseModel):
     role: Literal["admin", "member", "auditor"]
     document_scope: Literal["own", "all", "since_joined"] | None = None
     sign_company_only: bool | None = None
+    stamp_access: Literal["default", "placement", "configure"] | None = None
+    edit_branch_logo: bool | None = None
 
 
 class WorkspaceClosureUpdate(BaseModel):

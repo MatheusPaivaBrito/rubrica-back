@@ -135,6 +135,10 @@ class SignerCreate(BaseModel):
         return self
 
 
+class SelfSignerCreate(BaseModel):
+    preferred_locale: Literal["pt-BR", "en", "es", "ja-JP"] = "en"
+
+
 class SignerRead(BaseModel):
     id: UUID
     signature_request_id: UUID
@@ -204,6 +208,31 @@ class StampCustomization(BaseModel):
     @field_validator("logo_png_data_url")
     @classmethod
     def validate_logo(cls, value: str | None) -> str | None:
+        return _normalized_png_data_url(value)
+
+
+class StampCapabilitiesRead(BaseModel):
+    placement: bool = False
+    branding: bool = False
+    manage_branding: bool = False
+    self_personal_signer: bool = False
+
+
+class WorkspaceStampIdentityRead(BaseModel):
+    revision: str
+    customization: StampCustomization | None = None
+    inherited: bool = False
+    can_edit: bool = False
+    can_restore: bool = False
+
+
+class WorkspaceStampLogoUpdate(BaseModel):
+    expected_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    logo_png_data_url: str = Field(min_length=1, max_length=400_000)
+
+    @field_validator("logo_png_data_url")
+    @classmethod
+    def validate_logo(cls, value: str) -> str:
         return _normalized_png_data_url(value)
 
 

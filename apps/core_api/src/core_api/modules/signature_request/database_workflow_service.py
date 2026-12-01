@@ -3,16 +3,18 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 from hashlib import sha256
-from hmac import new as hmac_new
+from hmac import compare_digest, new as hmac_new
 from io import BytesIO
 from secrets import token_urlsafe
 from typing import Callable, Iterator
+from unicodedata import combining, normalize
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import and_, false, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from core_api.infrastructure.auth_context import active_auth_context
 from core_api.infrastructure.database.connection import SessionLocal
 from core_api.infrastructure.settings import settings
 from core_api.modules.billing.billing_service import billing_service
@@ -31,7 +33,7 @@ from core_api.modules.signature_request.signature_request_entity import AuditEve
 from core_api.modules.signature_request.notification_client import send_signature_invitation
 from core_api.modules.signature_request.identity_client import IdentitySummary, identity_summary
 from core_api.modules.signature_request.signed_pdf import _stamp_locale_for_country, canonical_json, evidence_sha256, generate_signed_pdf
-from core_api.modules.signature_request.workflow_schema import AuditEventRead, ClientEvidence, GeolocationEvidence, ParticipantRole, ReopenSignatureRequest, RequestStatus, SignatureEvidenceRead, SignatureMode, SignatureRequestCreate, SignatureRequestRead, SignerContactRead, SignerCreate, SignerRead, SignerRepresentativeRead, SignerStatus, SigningLinkRead, SigningRead, StampConfiguration, StampCustomization, StampPosition
+from core_api.modules.signature_request.workflow_schema import AuditEventRead, ClientEvidence, GeolocationEvidence, ParticipantRole, ReopenSignatureRequest, RequestStatus, SignatureEvidenceRead, SignatureMode, SignatureRequestCreate, SignatureRequestRead, SignerContactRead, SignerCreate, SignerRead, SignerRepresentativeRead, SignerStatus, SigningLinkRead, SigningRead, StampCapabilitiesRead, StampConfiguration, StampCustomization, StampPosition, WorkspaceStampIdentityRead
 from core_api.modules.signature_request.workflow_service import WorkflowError
 from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
 from core_api.modules.tenant.tenant_service import tenant_service
@@ -322,7 +324,12 @@ class DatabaseSignatureWorkflowService:
             tenant = db.get(TenantEntity, document.tenant_id)
             if tenant is None or tenant.deleted_at is not None:
                 raise WorkflowError("Tenant not found", 404)
+            default_stamp = (
+                self._workspace_stamp_default(db, tenant)
+                if billing_service.custom_stamp_branding_enabled(db, tenant.id) else None
+            )
             item = SignatureRequestEntity(
+                stamp_customization_snapshot=default_stamp.model_dump(mode="json") if default_stamp else None,
                 document_id=document.id,
                 document_version=document.version,
                 document_sha256=document.sha256,
@@ -524,6 +531,38 @@ class DatabaseSignatureWorkflowService:
                 ))
         return options
 
+    @staticmethod
+    def _personal_signer_restricted(
+        db, tenant: TenantEntity, email: str, *, user_id: UUID | None = None, lock: bool = False,
+    ) -> bool:
+        if tenant.kind != "business":
+            return False
+        match = func.lower(TenantMemberEntity.auth_user_id) == email
+        if user_id is not None:
+            match = or_(match, TenantMemberEntity.auth_user_uuid == user_id)
+        query = select(TenantMemberEntity.sign_company_only).where(
+            TenantMemberEntity.tenant_id == tenant.id,
+            TenantMemberEntity.deleted_at.is_(None),
+            TenantMemberEntity.status == "active",
+            match,
+        )
+        return any(db.scalars(query.with_for_update() if lock else query))
+
+    def add_self_signer(self, request_id: UUID, actor_id: str, preferred_locale: str) -> SignerRead:
+        context = active_auth_context()
+        if context is None or not context.user_id or context.subject.lower() != actor_id.strip().lower():
+            raise WorkflowError("An authenticated account is required", 403)
+        user_id = UUID(context.user_id)
+        profile = resolve_signing_profiles([user_id]).get(user_id)
+        if profile is None or profile[0].lower() != actor_id.strip().lower():
+            raise WorkflowError("The signing account is inactive or no longer matches the session", 403)
+        email, name = profile
+        return self.add_signer(request_id, SignerCreate(
+            name=(name or email).strip()[:180] or email[:180],
+            email=email,
+            preferred_locale=preferred_locale,
+        ), actor_id)
+
     def add_signer(self, request_id: str, payload: SignerCreate, actor_id: str) -> SignerRead:
         token = token_urlsafe(32)
         with SessionLocal.begin() as db:
@@ -531,17 +570,24 @@ class DatabaseSignatureWorkflowService:
             self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Signers can only be added to a draft request", 409)
-            email = payload.email.lower()
+            email = payload.email.strip().lower()
             name = payload.name
+            document = self._document(db, str(request.document_id))
+            tenant = db.get(TenantEntity, document.tenant_id)
+            if tenant is None:
+                raise WorkflowError("Tenant not found", 404)
+            if payload.participant_role == ParticipantRole.EXTERNAL_SIGNER:
+                context = active_auth_context()
+                user_id = UUID(context.user_id) if context and context.user_id and context.subject.lower() == email else None
+                if self._personal_signer_restricted(db, tenant, email, user_id=user_id, lock=True):
+                    raise WorkflowError("This member can only sign as a representative of the workspace company", 403)
             representation_snapshot = None
             if payload.participant_role == ParticipantRole.CORPORATE_SEAL:
                 raise WorkflowError("Corporate seal requires a configured organizational credential provider", 409)
             if payload.participant_role == ParticipantRole.COMPANY_REPRESENTATIVE:
-                document = self._document(db, str(request.document_id))
                 if payload.represented_tenant_id != document.tenant_id:
                     raise WorkflowError("The represented company must be the document tenant", 422)
-                tenant = db.get(TenantEntity, document.tenant_id)
-                if tenant is None or tenant.kind != "business":
+                if tenant.kind != "business":
                     raise WorkflowError("Company representation requires a business tenant", 409)
                 if not billing_service.business_features_enabled(db, tenant.id):
                     raise WorkflowError("A Professional or Team plan is required for company representation", 403)
@@ -685,7 +731,10 @@ class DatabaseSignatureWorkflowService:
             return self._signer_read(signer)
 
     def list_signer_contacts(self, tenant_id: UUID, actor_id: str, query: str = "") -> list[SignerContactRead]:
-        search = query.strip().lower()
+        def searchable(value: str) -> str:
+            return "".join(character for character in normalize("NFD", value.lower()) if not combining(character))
+
+        search = searchable(query.strip())
         with SessionLocal() as db:
             member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member"})
             statement = (
@@ -707,13 +756,44 @@ class DatabaseSignatureWorkflowService:
             seen: set[str] = set()
             for signer in db.scalars(statement).all():
                 email = signer.email.strip().lower()
-                if email in seen or (search and search not in signer.name.lower() and search not in email):
+                if email in seen or (search and search not in searchable(f"{signer.name} {email}")):
                     continue
                 seen.add(email)
                 contacts.append(SignerContactRead(name=signer.name, email=email))
                 if len(contacts) == 50:
                     break
             return contacts
+
+    @staticmethod
+    def _stamp_permissions(db, tenant: TenantEntity, member: TenantMemberEntity) -> tuple[bool, bool]:
+        level = "configure" if member.role == "admin" else member.stamp_access
+        return (
+            level in {"placement", "configure"} and billing_service.custom_stamp_placement_enabled(db, tenant.id),
+            level == "configure" and billing_service.custom_stamp_branding_enabled(db, tenant.id),
+        )
+
+    def stamp_capabilities(self, request_id: str, actor_id: str) -> StampCapabilitiesRead:
+        with SessionLocal() as db:
+            request = self._request(db, request_id)
+            self._require_request_access(db, request, actor_id, write=True)
+            if request.status != RequestStatus.DRAFT.value:
+                return StampCapabilitiesRead()
+            document = self._document(db, str(request.document_id))
+            tenant = db.get(TenantEntity, document.tenant_id)
+            member = tenant_service.require_role(db, tenant.id, actor_id, {"admin", "member"})
+            placement, branding = self._stamp_permissions(db, tenant, member)
+            context = active_auth_context()
+            user_id = UUID(context.user_id) if context and context.user_id else None
+            return StampCapabilitiesRead(
+                self_personal_signer=bool(
+                    user_id and tenant and not self._personal_signer_restricted(
+                        db, tenant, actor_id.strip().lower(), user_id=user_id,
+                    )
+                ),
+                placement=placement,
+                branding=branding,
+                manage_branding=branding and member.role == "admin",
+            )
 
     def stamp_configuration(self, request_id: str, actor_id: str) -> StampConfiguration:
         with SessionLocal() as db:
@@ -747,7 +827,9 @@ class DatabaseSignatureWorkflowService:
             document_id = document.id
             tenant_id = document.tenant_id
             version = request.document_version
-            placement_enabled = billing_service.custom_stamp_placement_enabled(db, tenant_id)
+            tenant = db.get(TenantEntity, tenant_id)
+            member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member"})
+            placement_enabled, _ = self._stamp_permissions(db, tenant, member)
         if payload.placements:
             if not placement_enabled:
                 raise WorkflowError("Active paid plan required for custom stamp placement", 403)
@@ -762,6 +844,28 @@ class DatabaseSignatureWorkflowService:
             self._require_request_access(db, request, actor_id, write=True)
             if request.status != RequestStatus.DRAFT.value:
                 raise WorkflowError("Stamp configuration is frozen after opening", 409)
+            tenant = db.get(TenantEntity, tenant_id)
+            member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member"})
+            placement_enabled, branding_enabled = self._stamp_permissions(db, tenant, member)
+            default_snapshot, prior_snapshots = self._stamp_customizations(request.stamp_customization_snapshot)
+            defaults = StampCustomization.model_validate(default_snapshot) if default_snapshot is not None else None
+            prior_customizations = {
+                key: StampCustomization.model_validate(value) for key, value in prior_snapshots.items()
+            }
+            if not placement_enabled and (payload.placements or request.stamp_placements):
+                raise WorkflowError("This member cannot position stamps", 403)
+            customization = payload.customization or defaults
+            signer_customizations = payload.signer_customizations
+            if (payload.customization or signer_customizations) and not branding_enabled:
+                raise WorkflowError("This member cannot configure stamps", 403)
+            if member.role != "admin":
+                if payload.customization is not None:
+                    raise WorkflowError("Only an administrator can change the default stamp", 403)
+                protected = ("primary_color", "show_logo", "logo_png_data_url")
+                for signer_id, signer_stamp in signer_customizations.items():
+                    base_stamp = prior_customizations.get(str(signer_id)) or defaults or StampCustomization()
+                    if any(getattr(base_stamp, field) != getattr(signer_stamp, field) for field in protected):
+                        raise WorkflowError("Only an administrator can change the stamp logo or colors", 403)
             signer_ids = set(db.scalars(select(SignerEntity.id).where(
                 SignerEntity.signature_request_id == request.id
             )).all())
@@ -792,28 +896,113 @@ class DatabaseSignatureWorkflowService:
                 )
             positions = sorted(payload.placements, key=lambda item: (item.order, item.page))
             for position in positions:
+                if tenant.kind == "business" and member.role != "admin" and not branding_enabled:
+                    previous_position = next((
+                        previous.get("display_variant", "full")
+                        for previous in request.stamp_placements or []
+                        if str(previous.get("signer_id")) == str(position.signer_id) and previous.get("page") == position.page
+                    ), None)
+                    base = prior_customizations.get(str(position.signer_id)) or defaults or StampCustomization()
+                    if position.display_variant != (previous_position or base.display_variant):
+                        raise WorkflowError("This member cannot change the stamp format", 403)
                 if position.signer_id not in signer_ids:
                     raise WorkflowError("Every stamp position must belong to a request signer", 422)
                 if position.page > page_count:
                     raise WorkflowError("Stamp position references a page that does not exist", 422)
             self._reject_overlapping_positions(positions)
-            if payload.customization is not None and not billing_service.custom_stamp_branding_enabled(db, tenant_id):
-                raise WorkflowError("Professional business plan with CNPJ required for stamp branding", 403)
             request.stamp_placements = [item.model_dump(mode="json") for item in positions] or None
+            by_signer = prior_customizations | {str(key): value for key, value in signer_customizations.items()}
             request.stamp_customization_snapshot = {
                 "schema": "per-signer-v1",
-                "default": payload.customization.model_dump(mode="json") if payload.customization else None,
-                "by_signer": {str(key): value.model_dump(mode="json") for key, value in payload.signer_customizations.items()},
-            } if payload.customization or payload.signer_customizations else None
+                "default": customization.model_dump(mode="json") if customization else None,
+                "by_signer": {str(key): value.model_dump(mode="json") for key, value in by_signer.items()},
+            } if customization or by_signer else None
             for signer in db.scalars(select(SignerEntity).where(SignerEntity.signature_request_id == request.id)).all():
                 signer.signature_mode = requested_modes[signer.id]
             self._audit(db, request.id, actor_id, "signature_request.stamp_configuration_saved", "signature_request", request.id, {"position_count": len(positions), "customized": payload.customization is not None})
             return StampConfiguration(
                 placements=positions,
-                customization=payload.customization,
-                signer_customizations=payload.signer_customizations,
+                customization=customization,
+                signer_customizations=by_signer,
                 signer_signature_modes=payload.signer_signature_modes,
             )
+
+    @staticmethod
+    def _workspace_stamp_default(db, tenant: TenantEntity) -> StampCustomization | None:
+        configuration = tenant.stamp_customization
+        regional_logo = configuration is not None and configuration.get("schema") == "branch-logo-v1"
+        if tenant.parent_workspace_id is not None and (configuration is None or regional_logo):
+            parent = db.get(TenantEntity, tenant.parent_workspace_id)
+            inherited = parent.stamp_customization if parent and parent.deleted_at is None else None
+            if regional_logo:
+                configuration = (inherited or {}) | {
+                    "show_logo": True, "logo_png_data_url": configuration["logo_png_data_url"],
+                }
+            else:
+                configuration = inherited
+        return StampCustomization.model_validate(configuration) if configuration is not None else None
+
+    @staticmethod
+    def _can_edit_workspace_logo(db, tenant: TenantEntity, member: TenantMemberEntity) -> bool:
+        return billing_service.custom_stamp_branding_enabled(db, tenant.id) and (
+            member.role == "admin" or (
+                tenant.parent_workspace_id is not None and member.tenant_id == tenant.id and member.edit_branch_logo
+            )
+        )
+
+    def workspace_stamp_identity(self, tenant_id: UUID, actor_id: str) -> WorkspaceStampIdentityRead:
+        with SessionLocal() as db:
+            member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member", "auditor"})
+            tenant = db.get(TenantEntity, tenant_id)
+            return self._workspace_stamp_identity(db, tenant, member)
+
+    def _workspace_stamp_identity(self, db, tenant: TenantEntity, member: TenantMemberEntity) -> WorkspaceStampIdentityRead:
+        can_edit = self._can_edit_workspace_logo(db, tenant, member)
+        branch = tenant.parent_workspace_id is not None
+        current = self._workspace_stamp_default(db, tenant)
+        inherited = branch and tenant.stamp_customization is None
+        revision = evidence_sha256({
+            "workspace": str(tenant.id),
+            "inherited": inherited,
+            "customization": current.model_dump(mode="json") if current else None,
+        })
+        return WorkspaceStampIdentityRead(
+            revision=revision,
+            customization=current,
+            can_edit=can_edit,
+            inherited=inherited,
+            can_restore=can_edit and branch and tenant.stamp_customization is not None,
+        )
+
+    def update_workspace_stamp_logo(
+        self, tenant_id: UUID, actor_id: str, logo: str | None, expected_revision: str,
+    ) -> WorkspaceStampIdentityRead:
+        with SessionLocal.begin() as db:
+            member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member", "auditor"})
+            member = db.get(TenantMemberEntity, member.id, with_for_update=True, populate_existing=True)
+            tenant = db.get(TenantEntity, tenant_id, with_for_update=True, populate_existing=True)
+            if tenant.workspace_closed_at is not None or member.status != "active" or member.deleted_at is not None or not self._can_edit_workspace_logo(db, tenant, member):
+                raise WorkflowError("Logo editing is not allowed for this workspace", 403)
+            current = self._workspace_stamp_identity(db, tenant, member)
+            if not compare_digest(current.revision, expected_revision):
+                raise WorkflowError("Workspace identity changed. Reopen it before saving", 409)
+            if logo is None:
+                if tenant.parent_workspace_id is None:
+                    raise WorkflowError("Only branches can restore inherited identity", 409)
+                tenant.stamp_customization = None
+            elif tenant.parent_workspace_id is not None and (
+                tenant.stamp_customization is None or tenant.stamp_customization.get("schema") == "branch-logo-v1"
+            ):
+                tenant.stamp_customization = {"schema": "branch-logo-v1", "logo_png_data_url": logo}
+            else:
+                configuration = current.customization or StampCustomization()
+                tenant.stamp_customization = configuration.model_copy(update={
+                    "show_logo": True, "logo_png_data_url": logo,
+                }).model_dump(mode="json")
+            self._audit(db, None, actor_id, "tenant.stamp_logo_updated", "tenant", tenant.id, {
+                "restored_inheritance": logo is None,
+            })
+            return self._workspace_stamp_identity(db, tenant, member)
 
     def tenant_stamp_customization(
         self, tenant_id: UUID, actor_id: str
@@ -821,7 +1010,7 @@ class DatabaseSignatureWorkflowService:
         with SessionLocal() as db:
             tenant_service.require_role(db, tenant_id, actor_id, {"admin"})
             tenant = db.get(TenantEntity, tenant_id)
-            return StampCustomization(**tenant.stamp_customization) if tenant and tenant.stamp_customization else None
+            return self._workspace_stamp_default(db, tenant) if tenant else None
 
     def save_tenant_stamp_customization(
         self, tenant_id: UUID, actor_id: str, payload: StampCustomization
