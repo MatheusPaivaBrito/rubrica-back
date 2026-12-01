@@ -1294,7 +1294,11 @@ def storage_workspaces(tmp_path, monkeypatch):
         f"storage-{role}-{uuid4().hex}@example.test" for role in ("owner", "foreign", "member")
     )
 
+    resolve_auth = auth_context._resolve_context
+
     def resolve_context(token):
+        if not token:
+            return resolve_auth(token)
         assert token in (owner, foreign, member)
         return auth_context.AuthContext(
             subject=token,
@@ -4275,3 +4279,267 @@ def test_drawn_workspace_default_wins_over_legacy_signer_override():
 
     assert customization == {"display_variant": "minimal", "require_drawn_signature": True}
     assert snapshot["by_signer"][str(signer_id)]["require_drawn_signature"] is False
+
+
+def test_duplicate_submission_can_finalize_the_same_ready_signature_concurrently(extended_signing_round, monkeypatch):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    artifact_ready = Event()
+    retry_has_request = Event()
+    finalizer_requests_lock = Event()
+    original_finalize = workflow._finalize_signature_operation
+    original_resolve = workflow._resolve_request
+    original_request = workflow._request
+
+    def resolve(*args, **kwargs):
+        result = original_resolve(*args, **kwargs)
+        if kwargs.get("lock") and artifact_ready.is_set():
+            retry_has_request.set()
+            assert finalizer_requests_lock.wait(5)
+        return result
+
+    def request(*args, **kwargs):
+        if kwargs.get("lock") and retry_has_request.is_set():
+            finalizer_requests_lock.set()
+        return original_request(*args, **kwargs)
+
+    def finalize(*args, **kwargs):
+        if not artifact_ready.is_set():
+            artifact_ready.set()
+            assert retry_has_request.wait(5)
+        return original_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "_resolve_request", resolve)
+    monkeypatch.setattr(workflow, "_request", request)
+    monkeypatch.setattr(workflow, "_finalize_signature_operation", finalize)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        original = workers.submit(workflow.sign, round_.token, round_.first, True, round_.stamp)
+        assert artifact_ready.wait(5)
+        duplicate = workers.submit(workflow.sign, round_.token, round_.first, True, round_.stamp)
+        assert original.result(timeout=10).status.value == "signed"
+        assert duplicate.result(timeout=10).status.value == "signed"
+
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert len(operations) == len(signatures) == used == 1
+    assert operations[0].status == "completed"
+    assert signatures[0].artifact_storage_key == operations[0].artifact_storage_key
+
+
+def test_second_signer_retries_after_in_flight_pdf_write(extended_signing_round, monkeypatch):
+    round_ = extended_signing_round
+    workflow = round_.case.workflow
+    writing = Event()
+    release = Event()
+    put = round_.case.storage.put
+
+    def block_first_write(*args, **kwargs):
+        if not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(round_.case.storage, "put", block_first_write)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(workflow.sign, round_.token, round_.first, True, round_.stamp)
+        try:
+            assert writing.wait(5)
+            with pytest.raises(WorkflowError) as busy:
+                workflow.sign(round_.token, round_.second, True, round_.stamp)
+            assert busy.value.status_code == 409
+            assert busy.value.code == "signature_request_busy"
+            operations, signatures, used = _extended_signature_rows(round_)
+            assert len(operations) == 1 and operations[0].status == "processing"
+            assert signatures == [] and used == 0
+        finally:
+            release.set()
+        assert first.result(timeout=10).status.value == "signed"
+
+    round_.clock.now += timedelta(seconds=1)
+    assert workflow.sign(round_.token, round_.second, True, round_.stamp).status.value == "signed"
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert len(operations) == len(signatures) == used == 2
+    by_user = {signature.auth_user_id: signature for signature in signatures}
+    assert by_user[round_.second].document_sha256 == by_user[round_.first].artifact_sha256
+    assert workflow.get_request(round_.request.id, round_.case.owner).status == RequestStatus.COMPLETED
+
+
+@pytest.fixture
+def configured_stamp_draft(representative_draft):
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    case = representative_draft
+    first, second = (
+        case.add_signer(
+            case.request.id, SignerCreate(name=label, email=f"{label}-{uuid4().hex}@example.test"), case.member,
+        )
+        for label in ("first-stamp-signer", "second-stamp-signer")
+    )
+    first_position = StampPosition(page=1, x=0.25, y=0.3, signer_id=first.id, display_variant="full")
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
+    saved = case.as_user(
+        case.owner, case.workflow.save_stamp_configuration, case.request.id, case.owner,
+        StampConfiguration(placements=[first_position], customization=StampCustomization(primary_color="#503991")),
+    )
+    return SimpleNamespace(case=case, first=first, second=second, position=first_position, saved=saved)
+
+
+@pytest.mark.parametrize("invalid", [
+    "unrelated position", "unrelated mode", "unrelated customization", "missing page", "overlap",
+])
+def test_failed_stamp_update_keeps_existing_placements_and_branding(configured_stamp_draft, invalid):
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    draft = configured_stamp_draft
+    case = draft.case
+    workflow = case.workflow
+    unknown = uuid4()
+    replacements = {
+        "unrelated position": {"placements": [draft.position.model_copy(update={"signer_id": unknown})]},
+        "unrelated mode": {"signer_signature_modes": {unknown: "serpro_timestamp"}},
+        "unrelated customization": {"signer_customizations": {unknown: StampCustomization()}},
+        "missing page": {"placements": [draft.position.model_copy(update={"page": 999})]},
+        "overlap": {"placements": [draft.position, draft.position.model_copy(update={"signer_id": draft.second.id})]},
+    }
+    payload = StampConfiguration(
+        customization=StampCustomization(primary_color="#ac1029"), **replacements[invalid],
+    )
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.owner, workflow.save_stamp_configuration, case.request.id, case.owner, payload)
+    assert denied.value.status_code == 422
+    assert case.as_user(case.owner, workflow.stamp_configuration, case.request.id, case.owner) == draft.saved
+
+
+@pytest.mark.parametrize(("event", "status"), [
+    ("member permission revoked", 403), ("downgraded to free", 409), ("request opened", 409),
+])
+def test_stamp_save_rechecks_state_after_reading_the_frozen_pdf(configured_stamp_draft, monkeypatch, event, status):
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration
+
+    draft = configured_stamp_draft
+    case = draft.case
+    workflow = case.workflow
+    get_content = workflow.get_content
+
+    def changed_while_reading(*args, **kwargs):
+        content = get_content(*args, **kwargs)
+        if event == "request opened":
+            case.as_user(case.owner, workflow.open_request, case.request.id, case.owner)
+        else:
+            with SessionLocal.begin() as db:
+                if event == "member permission revoked":
+                    _qa_membership(db, case.tenant_id, case.member).stamp_access = "default"
+                else:
+                    account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+                    account.current_product_code = None
+                    account.status = "not_configured"
+        return content
+
+    monkeypatch.setattr(workflow, "get_content", changed_while_reading)
+    actor = case.member if event == "member permission revoked" else case.owner
+    moved = draft.position.model_copy(update={"x": 0.75})
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(actor, workflow.save_stamp_configuration, case.request.id, actor, StampConfiguration(placements=[moved]))
+    assert denied.value.status_code == status
+
+    with SessionLocal() as db:
+        row = db.get(SignatureRequestEntity, case.request.id)
+        assert row.stamp_placements == [draft.position.model_dump(mode="json")]
+        assert row.stamp_customization_snapshot["default"]["primary_color"] == "#503991"
+
+
+@pytest.mark.parametrize("current", ["configuring", "closed", "paused-plan", "foreign"])
+def test_workspace_branding_uses_live_role_plan_and_tenant(representative_draft, current):
+    from core_api.modules.signature_request.workflow_schema import StampCustomization
+
+    case = representative_draft
+    workflow = case.workflow
+    root = case.as_user(case.owner, workflow.workspace_stamp_identity, case.tenant_id, case.owner)
+    assert root.can_configure
+    if current == "configuring":
+        with SessionLocal.begin() as db:
+            _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
+        actor = case.member
+    elif current == "foreign":
+        actor = case.foreign
+    else:
+        actor = case.owner
+        with SessionLocal.begin() as db:
+            if current == "closed":
+                db.get(TenantEntity, case.tenant_id).workspace_closed_at = DateTimeService.utc_now()
+            else:
+                db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id)).status = "paused"
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(
+            actor, workflow.update_workspace_stamp_identity, case.tenant_id, actor,
+            StampCustomization(template="business"), root.revision,
+        )
+    expected = {"configuring": 403, "closed": 410, "paused-plan": 409, "foreign": 403}
+    assert denied.value.status_code == expected[current]
+    with SessionLocal() as db:
+        assert db.get(TenantEntity, case.tenant_id).stamp_customization is None
+
+
+def test_only_one_concurrent_branding_update_wins_a_workspace_revision(representative_draft):
+    from core_api.modules.signature_request.workflow_schema import StampCustomization
+
+    case = representative_draft
+    workflow = case.workflow
+    initial = case.as_user(case.owner, workflow.workspace_stamp_identity, case.tenant_id, case.owner)
+    simultaneous = Barrier(2, timeout=5)
+
+    def save(color):
+        simultaneous.wait()
+        try:
+            return case.as_user(
+                case.owner, workflow.update_workspace_stamp_identity, case.tenant_id, case.owner,
+                StampCustomization(primary_color=color), initial.revision,
+            )
+        except WorkflowError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first, second = workers.map(save, ("#123456", "#654321"))
+    results = [first, second]
+    rejected, = [result for result in results if isinstance(result, WorkflowError)]
+    saved, = [result for result in results if not isinstance(result, WorkflowError)]
+    assert rejected.status_code == 409
+    current = case.as_user(case.owner, workflow.workspace_stamp_identity, case.tenant_id, case.owner)
+    assert current == saved and current.revision != initial.revision
+
+
+@pytest.mark.parametrize(("role", "status"), [
+    ("anonymous", 401), ("member", 403), ("auditor", 403), ("foreign", 403), ("owner", 200),
+])
+def test_price_preview_route_restricts_stripe_catalog_to_workspace_admins(storage_workspaces, monkeypatch, role, status):
+    case = storage_workspaces
+    if role == "auditor":
+        with SessionLocal.begin() as db:
+            _qa_membership(db, case.tenant_id, case.member).role = "auditor"
+    actor = case.member if role in {"member", "auditor"} else getattr(case, role, None)
+    monkeypatch.setattr(core_settings, "BILLING_PROVIDER", "stripe")
+    monkeypatch.setattr(core_settings, "STRIPE_SECRET_KEY", "sk_test_catalog_fixture")
+    for plan in ("ESSENTIAL", "PROFESSIONAL", "TEAM"):
+        for period in ("MONTHLY", "ANNUAL"):
+            monkeypatch.setattr(core_settings, f"STRIPE_PRICE_{plan}_{period}_BRL", None)
+    monkeypatch.setattr(core_settings, "STRIPE_PRICE_ESSENTIAL_MONTHLY_BRL", "price_preview_brl")
+    calls = []
+
+    def price(_, price_id):
+        calls.append(price_id)
+        return {"active": True, "currency": "brl", "unit_amount": 1190,
+                "recurring": {"interval": "month", "interval_count": 1}}
+
+    monkeypatch.setattr(StripeBillingProvider, "catalog_price", price)
+    headers = {"Authorization": f"Bearer {actor}"} if actor else {}
+    with TestClient(core_app) as client:
+        response = client.get(f"/billing/tenants/{case.tenant_id}/plan-prices", headers=headers)
+
+    assert response.status_code == status
+    if role == "owner":
+        assert calls == ["price_preview_brl"]
+        assert response.json() == [{
+            "product_code": "rubrica_base", "billing_interval": "month", "currency": "BRL", "unit_amount": 1190,
+        }]
+    else:
+        assert calls == []

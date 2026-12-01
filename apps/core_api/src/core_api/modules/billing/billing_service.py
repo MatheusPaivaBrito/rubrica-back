@@ -128,12 +128,16 @@ class BillingService:
                 price = request.result()
             except stripe.StripeError:
                 continue
-            recurring = price.get("recurring") or {}
+            recurring = price.get("recurring")
+            if not isinstance(recurring, Mapping):
+                continue
             amount = price.get("unit_amount")
+            interval_count = recurring.get("interval_count")
             if (
-                price.get("active") and price.get("currency") == currency.lower()
+                price.get("active") is True and price.get("currency") == currency.lower()
                 and type(amount) is int and amount >= 0
-                and recurring.get("interval") == interval and recurring.get("interval_count") == 1
+                and recurring.get("interval") == interval
+                and type(interval_count) is int and interval_count == 1
             ):
                 prices.append(BillingPlanPriceRead(
                     product_code=product_code, billing_interval=interval,

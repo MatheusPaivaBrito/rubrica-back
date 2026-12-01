@@ -6,10 +6,10 @@ from uuid import UUID
 from base64 import b64decode, b64encode
 from io import BytesIO
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-def _normalized_png_data_url(value: str | None) -> str | None:
+def _normalized_png_data_url(value: str | None, *, require_visible_pixels: bool = False) -> str | None:
     if value is None:
         return None
     prefix = "data:image/png;base64,"
@@ -19,15 +19,17 @@ def _normalized_png_data_url(value: str | None) -> str | None:
         content = b64decode(value[len(prefix):], validate=True)
         if len(content) > 256_000:
             raise ValueError("PNG exceeds 256 KB")
-        with Image.open(BytesIO(content)) as source:
+        with Image.open(BytesIO(content), formats=("PNG",)) as source:
             source.verify()
-        with Image.open(BytesIO(content)) as source:
+        with Image.open(BytesIO(content), formats=("PNG",)) as source:
             if source.width > 2048 or source.height > 2048 or source.width * source.height > 4_000_000:
                 raise ValueError("PNG dimensions exceed the supported limit")
             normalized = source.convert("RGBA")
+            if require_visible_pixels and not normalized.getchannel("A").getbbox():
+                raise ValueError("Drawing must have visible pixels")
             output = BytesIO()
             normalized.save(output, format="PNG", optimize=True)
-    except (OSError, UnidentifiedImageError, ValueError) as exc:
+    except (OSError, Image.DecompressionBombError, ValueError) as exc:
         raise ValueError("PNG image is invalid") from exc
     encoded = b64encode(output.getvalue()).decode("ascii")
     if len(encoded) > 400_000:
@@ -289,7 +291,7 @@ class SignCommand(BaseModel):
     @field_validator("drawn_signature_png_data_url")
     @classmethod
     def validate_drawn_signature(cls, value: str | None) -> str | None:
-        return _normalized_png_data_url(value)
+        return _normalized_png_data_url(value, require_visible_pixels=True)
 
 
 class SignatureEvidenceRead(BaseModel):

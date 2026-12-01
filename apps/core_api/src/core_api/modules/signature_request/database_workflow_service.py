@@ -1644,15 +1644,21 @@ class DatabaseSignatureWorkflowService:
         self, operation_id: UUID, auth_user_id: str
     ) -> SignerRead:
         with SessionLocal.begin() as db:
-            operation = db.scalar(
-                select(SignatureOperationEntity)
-                .where(SignatureOperationEntity.id == operation_id)
-                .with_for_update()
-            )
-            if operation is None or operation.auth_user_id != auth_user_id.lower():
+            scope = db.execute(
+                select(SignatureOperationEntity.signature_request_id, SignatureOperationEntity.signer_id)
+                .where(
+                    SignatureOperationEntity.id == operation_id,
+                    SignatureOperationEntity.auth_user_id == auth_user_id.lower(),
+                )
+            ).one_or_none()
+            if scope is None:
                 raise WorkflowError("Signature operation not found", 404)
-            request = self._request(db, str(operation.signature_request_id), lock=True)
-            signer = self._signer(db, str(operation.signer_id), request.id, lock=True)
+            # Preparation and finalization must lock the request, signer, and operation in that order.
+            request = self._request(db, str(scope.signature_request_id), lock=True)
+            signer = self._signer(db, str(scope.signer_id), request.id, lock=True)
+            operation = db.get(SignatureOperationEntity, operation_id, with_for_update=True)
+            if operation is None:
+                raise WorkflowError("Signature operation not found", 404)
             if operation.status == "completed" and signer.status == SignerStatus.SIGNED.value:
                 return self._signer_read(signer)
             self._require_workspace_signing_permission(db, request, signer, auth_user_id)

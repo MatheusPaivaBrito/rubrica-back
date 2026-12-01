@@ -701,3 +701,55 @@ def test_qa_st_18_customer_idempotency_is_stable_and_workspace_scoped(monkeypatc
     assert calls[0]["idempotency_key"] == calls[2]["idempotency_key"]
     assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
     assert {call["email"] for call in calls} == {"same@example.test"}
+
+
+@pytest.fixture
+def stripe_catalog(monkeypatch):
+    from core_api.modules.billing.providers import stripe_provider
+
+    retrieves = []
+
+    def retrieve(price_id):
+        retrieves.append(price_id)
+        return {"id": price_id, "unit_amount": len(retrieves)}
+
+    prices = SimpleNamespace(retrieve=retrieve)
+    monkeypatch.setattr(stripe_provider.settings, "STRIPE_SECRET_KEY", "sk_test_catalog")
+    monkeypatch.setattr(stripe_provider.stripe, "StripeClient", lambda *_, **__: SimpleNamespace(v1=SimpleNamespace(prices=prices)))
+    clock = [59.0]
+    monkeypatch.setattr(stripe_provider, "monotonic", lambda: clock[0])
+    stripe_provider._retrieve_catalog_price.cache_clear()
+    try:
+        yield StripeBillingProvider(), clock, retrieves, prices
+    finally:
+        stripe_provider._retrieve_catalog_price.cache_clear()
+
+
+def test_catalog_cache_keeps_price_ids_separate_and_refreshes_next_window(stripe_catalog):
+    provider, clock, retrieves, _ = stripe_catalog
+
+    assert provider.catalog_price("price_usd") == {"id": "price_usd", "unit_amount": 1}
+    assert provider.catalog_price("price_jpy") == {"id": "price_jpy", "unit_amount": 2}
+    assert provider.catalog_price("price_usd")["unit_amount"] == 1
+    assert retrieves == ["price_usd", "price_jpy"]
+
+    clock[0] = 60.0
+    assert provider.catalog_price("price_usd")["unit_amount"] == 3
+    assert retrieves == ["price_usd", "price_jpy", "price_usd"]
+
+
+def test_catalog_cache_does_not_keep_transient_failures(stripe_catalog, monkeypatch):
+    provider, _, retrieves, prices = stripe_catalog
+    original_retrieve = prices.retrieve
+
+    def unavailable(_):
+        raise TimeoutError("Stripe catalog unavailable")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(prices, "retrieve", unavailable)
+        with pytest.raises(TimeoutError, match="catalog unavailable"):
+            provider.catalog_price("price_jpy")
+
+    assert prices.retrieve is original_retrieve
+    assert provider.catalog_price("price_jpy")["id"] == "price_jpy"
+    assert retrieves == ["price_jpy"]

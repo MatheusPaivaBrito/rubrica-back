@@ -252,3 +252,19 @@ def test_final_pdf_embeds_drawn_signature_and_company_logo_on_configured_pages()
     assert len(pages[2].images) == 0
     assert "Signatário de teste" not in pages[0].extract_text()
     assert "Empresa de Teste Ltda." in pages[1].extract_text()
+
+
+@pytest.mark.parametrize("width,height", [(120, 40), (40, 120), (60, 60)], ids=["wide", "tall", "square"])
+def test_stamp_logo_preserves_visible_proportions_after_trimming(width, height):
+    from PIL import Image
+
+    from core_api.modules.signature_request.signed_pdf import _trim_transparent_png
+
+    content = Image.new("RGBA", (240, 240))
+    content.paste("#aa2357", (7, 11, 7 + width, 11 + height))
+    encoded = BytesIO()
+    content.save(encoded, format="PNG")
+
+    with Image.open(_trim_transparent_png(encoded.getvalue())) as trimmed:
+        assert trimmed.size == (width, height)
+        assert trimmed.getpixel((0, 0)) == (170, 35, 87, 255)
