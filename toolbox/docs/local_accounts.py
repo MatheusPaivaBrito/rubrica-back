@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 from shutil import copyfile
 
+from PIL import Image, ImageOps
+
 from toolbox.seeds.local_accounts_catalog import (
     ACCOUNTS, LIFETIME, PROFESSIONAL, STAGING_ACCOUNTS, STAGING_CHECKOUT_ACCOUNTS, TEAM,
 )
@@ -11,6 +13,7 @@ from toolbox.seeds.scenario_pdf import scenario_pdf
 
 
 DOCUMENT_ROUTES = {
+    "stamp-logo.md": "logo-para-carimbo.md",
     "test-document-generator.md": "gerador-cpf-cnpj.md",
     "staging-commands.md": "staging-commands.md",
     "ARCHITECTURE.md": "architecture.md",
@@ -147,6 +150,12 @@ def main() -> None:
         Path("../rubrica-web/public/icons/rubrica-brand/mark/48x48/rubrica-mark-primary-48x48.png"),
         assets / "rubrica-favicon.png",
     )
+    with Image.open(assets / "rubrica-logo.png") as original:
+        logo = original.convert("RGBA")
+    logo = ImageOps.contain(logo.crop(logo.getchannel("A").getbbox()), (480, 240), Image.Resampling.LANCZOS)
+    stamp_logo = Image.new("RGBA", (480, 240))
+    stamp_logo.paste(logo, ((stamp_logo.width - logo.width) // 2, (stamp_logo.height - logo.height) // 2))
+    stamp_logo.save(assets / "rubrica-logo-carimbo.png", optimize=True)
     _copy_documentation(target)
     home = target / "index.md"
     home.write_text(
@@ -155,6 +164,7 @@ def main() -> None:
         "- [Contas de desenvolvimento](test-accounts.md)\n"
         "- [Comandos de staging](staging-commands.md)\n"
         "- [Gerador de CPF e CNPJ](gerador-cpf-cnpj.md)\n"
+        "- [Logo para carimbo](logo-para-carimbo.md)\n"
         "- [Arquitetura](architecture.md)\n"
         "- [Preparação de produção](production.md)\n"
         "- [Carimbo do tempo SERPRO](serpro-timestamp.md)\n"

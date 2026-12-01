@@ -18,6 +18,7 @@ nav:
   - Contas de desenvolvimento: test-accounts.md
   - Comandos de staging: staging-commands.md
   - Gerador de CPF e CNPJ: gerador-cpf-cnpj.md
+  - Logo para carimbo: logo-para-carimbo.md
   - Arquitetura: architecture.md
   - Operação:
       - Produção: production.md

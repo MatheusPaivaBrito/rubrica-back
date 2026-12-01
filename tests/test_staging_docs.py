@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import yaml
+from PIL import Image
 
 from toolbox.docs import local_accounts
 
@@ -80,6 +81,14 @@ def test_mkdocs_serves_nested_pages_and_assets_under_docs_prefix(portal, tmp_pat
             assert "fictional-test-password" in accounts
             with urlopen(f"http://127.0.0.1:{port}/docs/staging-commands/", timeout=3) as response:
                 assert "make staging-check-users" in response.read().decode()
+            with urlopen(f"http://127.0.0.1:{port}/docs/logo-para-carimbo/", timeout=3) as response:
+                assert 'download="rubrica-logo-carimbo.png"' in response.read().decode()
+            with urlopen(f"http://127.0.0.1:{port}/docs/assets/rubrica-logo-carimbo.png", timeout=3) as response:
+                assert "image/png" in response.headers["Content-Type"]
+                assert len(response.read()) <= 256_000
+            with Image.open(portal / "assets/rubrica-logo-carimbo.png") as logo:
+                assert logo.size == (480, 240)
+                assert logo.mode == "RGBA"
             assert '../assets/local_accounts.css' in accounts
             with urlopen(f"http://127.0.0.1:{port}/docs/assets/local_accounts.css", timeout=3) as response:
                 assert "text/css" in response.headers["Content-Type"]
