@@ -57,4 +57,4 @@ Estes comandos operam apenas sobre a instância local de Observability na porta 
 
 ## Testes automatizados
 
-- `make staging-test` — executa as suítes completas do backend e do frontend a partir dos commits atuais. Usa Docker com PostgreSQL e Redis descartáveis. O frontend deve estar em `../rubrica-front`. Use `FRONTEND_DIR=/caminho/rubrica-front` para outro checkout.
+- `make staging-test` — executa as suítes completas do backend e do frontend a partir dos commits atuais. Usa Docker com PostgreSQL e Redis descartáveis. Ao passar, mostra os totais aprovados do backend, do frontend e da bateria. O frontend deve estar em `../rubrica-front`. Use `FRONTEND_DIR=/caminho/rubrica-front` para outro checkout.

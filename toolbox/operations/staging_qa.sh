@@ -9,6 +9,16 @@ export TZ=UTC
 
 error() { printf '[erro] %s\n' "$*" >&2; exit 1; }
 
+approved_count() {
+  awk -v suite="$1:" '
+    $1 == "[ok]" && $2 == suite && $3 ~ /^[1-9][0-9]*$/ && $4 == "testes" && $5 == "aprovados" {
+      total = $3
+      matches++
+    }
+    END { if (matches != 1) exit 1; print total }
+  ' "$2"
+}
+
 scratch="$(mktemp -d /tmp/rubrica-staging-qa.XXXXXX)"
 run_id="$(date -u +%Y%m%dT%H%M%S | tr A-Z a-z)-$$"
 tools_image="rubrica-qa-staging:$run_id"
@@ -57,7 +67,7 @@ counts = {name: int(suite.get(name, "0")) for name in ("tests", "errors", "failu
 if not counts["tests"] or any(counts[name] for name in ("errors", "failures", "skipped")):
     raise SystemExit(f"[erro] Relatório do backend: {counts}")
 print("[ok] Backend:", counts["tests"], "testes aprovados")'"'"'
-  '
+  ' | tee "$scratch/backend.log"
 
 printf '\n[qa] Frontend %s em Node 24 descartável\n' "${frontend_commit:0:7}"
 git -C "$frontend" archive "$frontend_commit"   | docker run --rm -i -e TZ=UTC node:24 bash -euc '
@@ -72,5 +82,9 @@ git -C "$frontend" archive "$frontend_commit"   | docker run --rm -i -e TZ=UTC n
         process.exit(1);
       }
       console.log("[ok] Frontend:", report.numPassedTests, "testes aprovados");'"'"'
-    '
-printf '\n[ok] Bateria completa aprovada\n'
+    ' | tee "$scratch/frontend.log"
+
+backend_approved="$(approved_count Backend "$scratch/backend.log")" || error "Contagem do backend indisponível."
+frontend_approved="$(approved_count Frontend "$scratch/frontend.log")" || error "Contagem do frontend indisponível."
+printf '\n[ok] Bateria completa aprovada\nBackend: %d\nFrontend: %d\nTotal aprovado: %d\n' \
+  "$backend_approved" "$frontend_approved" "$((backend_approved + frontend_approved))"

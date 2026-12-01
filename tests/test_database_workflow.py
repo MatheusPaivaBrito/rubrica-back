@@ -4259,3 +4259,19 @@ def test_workspace_drawing_requirement_cannot_be_disabled_in_a_draft(representat
     assert saved.customization.require_drawn_signature
     assert saved.signer_customizations[signer.id].display_variant == "minimal"
     assert saved.signer_customizations[signer.id].require_drawn_signature
+
+
+def test_drawn_workspace_default_wins_over_legacy_signer_override():
+    signer_id = uuid4()
+    snapshot = {
+        "schema": "per-signer-v1",
+        "default": {"require_drawn_signature": True},
+        "by_signer": {
+            str(signer_id): {"display_variant": "minimal", "require_drawn_signature": False},
+        },
+    }
+
+    customization = DatabaseSignatureWorkflowService._signer_stamp_customization(snapshot, signer_id)
+
+    assert customization == {"display_variant": "minimal", "require_drawn_signature": True}
+    assert snapshot["by_signer"][str(signer_id)]["require_drawn_signature"] is False
