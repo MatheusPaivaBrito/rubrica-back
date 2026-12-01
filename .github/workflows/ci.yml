@@ -46,6 +46,9 @@ jobs:
       - name: Validate Compose configuration
         run: docker compose --env-file .env.example -f compose/local.yml --profile gateway config -q
 
+      - name: Validate production Compose isolation
+        run: make production-test-config PRODUCTION_TEST_ENV_FILE=.env.production.example
+
       - name: Prepare CI environment
         run: cp .env.example .env
 

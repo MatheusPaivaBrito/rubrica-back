@@ -2,6 +2,7 @@ LOCAL_ENV_FILE ?= .env
 DEV_ENV_FILE ?= $(LOCAL_ENV_FILE)
 STAGING_ENV_FILE ?= .env.staging
 PRODUCTION_ENV_FILE ?= .env.production
+PRODUCTION_TEST_ENV_FILE ?= $(if $(wildcard $(PRODUCTION_ENV_FILE)),$(PRODUCTION_ENV_FILE),.env.production.example)
 DOCS_ENV_FILE ?= $(if $(wildcard $(DEV_ENV_FILE)),$(DEV_ENV_FILE),.env.example)
 -include $(LOCAL_ENV_FILE)
 export
@@ -85,14 +86,23 @@ help:
 	@echo "  make document-crypto-benchmark Mede criptografia em chunks sem a rede R2"
 	@echo ""
 	@echo "Produção — resumo; use 'make help-production' para operações avançadas"
+	@echo "  make production-test          Valida o Compose e roda a bateria isolada"
 	@echo "  make production-ensure        Valida ambiente sem alterar produção"
 	@echo "  make production-migrate       Aplica migrations explicitamente"
 	@echo "  make production-up            Constrói e sobe a stack"
 	@echo "  make production-status        Exibe o estado dos serviços"
 	@echo "  make production-provider-check Verifica providers seguros"
 
-.PHONY: staging-test
-staging-test:
+.PHONY: staging-test production-test production-test-config
+production-test: production-test-config
+
+production-test-config:
+	@bash -o pipefail -c '$(ISOLATED_COMPOSE) --env-file "$(PRODUCTION_TEST_ENV_FILE)" \
+		-f $(PRODUCTION_COMPOSE_FILE) -f $(PRODUCTION_R2_COMPOSE_FILE) \
+		-f $(PRODUCTION_TIMESTAMP_COMPOSE_FILE) config --format json \
+		| python3 toolbox/checks/compose_contract.py production'
+
+staging-test production-test:
 	env -i PATH="$(PATH)" HOME="$(HOME)" bash toolbox/operations/staging_qa.sh "$(FRONTEND_DIR)"
 
 staging-help:

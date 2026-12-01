@@ -74,6 +74,7 @@ git -C "$frontend" archive "$frontend_commit"   | docker run --rm -i -e TZ=UTC n
       mkdir /app
       cd /app
       tar -xf -
+      npm install --global --ignore-scripts "$(node -p "require(\"./package.json\").packageManager")"
       npm ci --no-audit --no-fund
       npm test -- --watch=false --reporters=json --output-file=/tmp/frontend-qa.json
       node -e '"'"'const report = require("/tmp/frontend-qa.json");
