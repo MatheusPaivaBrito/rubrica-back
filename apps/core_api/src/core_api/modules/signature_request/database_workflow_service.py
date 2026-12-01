@@ -970,12 +970,26 @@ class DatabaseSignatureWorkflowService:
             revision=revision,
             customization=current,
             can_edit=can_edit,
+            can_configure=can_edit and member.role == "admin",
             inherited=inherited,
             can_restore=can_edit and branch and tenant.stamp_customization is not None,
         )
 
     def update_workspace_stamp_logo(
         self, tenant_id: UUID, actor_id: str, logo: str | None, expected_revision: str,
+    ) -> WorkspaceStampIdentityRead:
+        return self._save_workspace_stamp_identity(tenant_id, actor_id, expected_revision, logo=logo)
+
+    def update_workspace_stamp_identity(
+        self, tenant_id: UUID, actor_id: str, customization: StampCustomization, expected_revision: str,
+    ) -> WorkspaceStampIdentityRead:
+        return self._save_workspace_stamp_identity(
+            tenant_id, actor_id, expected_revision, customization=customization,
+        )
+
+    def _save_workspace_stamp_identity(
+        self, tenant_id: UUID, actor_id: str, expected_revision: str, *,
+        logo: str | None = None, customization: StampCustomization | None = None,
     ) -> WorkspaceStampIdentityRead:
         with SessionLocal.begin() as db:
             member = tenant_service.require_role(db, tenant_id, actor_id, {"admin", "member", "auditor"})
@@ -984,8 +998,16 @@ class DatabaseSignatureWorkflowService:
             if tenant.workspace_closed_at is not None or member.status != "active" or member.deleted_at is not None or not self._can_edit_workspace_logo(db, tenant, member):
                 raise WorkflowError("Logo editing is not allowed for this workspace", 403)
             current = self._workspace_stamp_identity(db, tenant, member)
+            if customization is not None and not current.can_configure:
+                raise WorkflowError("Only an administrator can configure the workspace identity", 403)
             if not compare_digest(current.revision, expected_revision):
                 raise WorkflowError("Workspace identity changed. Reopen it before saving", 409)
+            if customization is not None:
+                tenant.stamp_customization = customization.model_dump(mode="json")
+                self._audit(db, None, actor_id, "tenant.stamp_customization_saved", "tenant", tenant.id, {
+                    "template": customization.template, "show_logo": customization.show_logo,
+                })
+                return self._workspace_stamp_identity(db, tenant, member)
             if logo is None:
                 if tenant.parent_workspace_id is None:
                     raise WorkflowError("Only branches can restore inherited identity", 409)

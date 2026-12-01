@@ -28,6 +28,7 @@ from core_api.modules.signature_request.workflow_schema import (
     StampConfiguration,
     StampCustomization,
     WorkspaceStampIdentityRead,
+    WorkspaceStampIdentityUpdate,
     WorkspaceStampLogoUpdate,
 )
 from core_api.modules.signature_request.database_workflow_service import database_workflow_service as workflow_service
@@ -147,6 +148,16 @@ def workspace_stamp_identity(
     tenant_id: UUID, context: AuthContext = Depends(require_permission("documents:read")),
 ) -> WorkspaceStampIdentityRead:
     return workflow_service.workspace_stamp_identity(tenant_id, context.subject)
+
+
+@router.put("/tenants/{tenant_id}/stamp-identity", response_model=WorkspaceStampIdentityRead)
+def update_workspace_stamp_identity(
+    tenant_id: UUID, payload: WorkspaceStampIdentityUpdate,
+    context: AuthContext = Depends(require_permission("documents:read")),
+) -> WorkspaceStampIdentityRead:
+    return workflow_service.update_workspace_stamp_identity(
+        tenant_id, context.subject, payload.customization, payload.expected_revision,
+    )
 
 
 @router.put("/tenants/{tenant_id}/stamp-identity/logo", response_model=WorkspaceStampIdentityRead)

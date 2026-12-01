@@ -223,7 +223,13 @@ class WorkspaceStampIdentityRead(BaseModel):
     customization: StampCustomization | None = None
     inherited: bool = False
     can_edit: bool = False
+    can_configure: bool = False
     can_restore: bool = False
+
+
+class WorkspaceStampIdentityUpdate(BaseModel):
+    expected_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    customization: StampCustomization
 
 
 class WorkspaceStampLogoUpdate(BaseModel):

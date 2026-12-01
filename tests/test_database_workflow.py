@@ -4110,6 +4110,13 @@ def test_branch_logo_delegation_preserves_scope_and_draft_snapshots(representati
     identity = case.as_user(case.foreign, workflow.workspace_stamp_identity, case.foreign_id, case.foreign)
     assert identity.inherited and identity.can_edit and not identity.can_restore
     assert identity.customization == StampCustomization(show_logo=True, logo_png_data_url=old_logo)
+    assert not identity.can_configure
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(
+            case.foreign, workflow.update_workspace_stamp_identity, case.foreign_id, case.foreign,
+            StampCustomization(primary_color="#551111"), identity.revision,
+        )
+    assert denied.value.status_code == 403
     document = case.as_user(case.owner, workflow.create_document, case.payload.model_copy(update={
         "organization_id": f"qa-{case.foreign_id}",
     }), case.pdf)
@@ -4134,6 +4141,24 @@ def test_branch_logo_delegation_preserves_scope_and_draft_snapshots(representati
     with pytest.raises(WorkflowError) as denied:
         case.as_user(case.foreign, workflow.update_workspace_stamp_logo, case.foreign_id, case.foreign, branch_logo, restored.revision)
     assert denied.value.status_code == 403
+    owner_state = case.as_user(case.owner, workflow.workspace_stamp_identity, case.foreign_id, case.owner)
+    assert owner_state.can_configure
+    customized = case.as_user(
+        case.owner, workflow.update_workspace_stamp_identity, case.foreign_id, case.owner,
+        StampCustomization(primary_color="#551111", template="business", require_drawn_signature=True),
+        owner_state.revision,
+    )
+    assert customized.customization.primary_color == "#551111"
+    assert customized.customization.template == "business"
+    assert customized.customization.require_drawn_signature
+    assert not customized.inherited
+    with pytest.raises(WorkflowError) as stale:
+        case.as_user(
+            case.owner, workflow.update_workspace_stamp_identity, case.foreign_id, case.owner,
+            StampCustomization(), owner_state.revision,
+        )
+    assert stale.value.status_code == 409
+
 
 
 def test_member_stamp_levels_are_enforced_at_save(representative_draft):
