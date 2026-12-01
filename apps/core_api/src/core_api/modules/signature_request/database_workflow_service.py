@@ -856,6 +856,11 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("This member cannot position stamps", 403)
             customization = payload.customization or defaults
             signer_customizations = payload.signer_customizations
+            if defaults and defaults.require_drawn_signature and (
+                not customization.require_drawn_signature
+                or any(not stamp.require_drawn_signature for stamp in signer_customizations.values())
+            ):
+                raise WorkflowError("The workspace requires a drawn signature for this request", 403)
             if (payload.customization or signer_customizations) and not branding_enabled:
                 raise WorkflowError("This member cannot configure stamps", 403)
             if member.role != "admin":
@@ -1978,7 +1983,10 @@ class DatabaseSignatureWorkflowService:
     @classmethod
     def _signer_stamp_customization(cls, snapshot: dict[str, object] | None, signer_id: UUID) -> dict[str, object] | None:
         default, by_signer = cls._stamp_customizations(snapshot)
-        return by_signer.get(str(signer_id), default)
+        customization = by_signer.get(str(signer_id), default)
+        if default and default.get("require_drawn_signature") and customization is not None:
+            return customization | {"require_drawn_signature": True}
+        return customization
 
     def _signer(self, db, identifier: str, request_id: UUID, lock: bool = False) -> SignerEntity:
         try:

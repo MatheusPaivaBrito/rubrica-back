@@ -4228,3 +4228,34 @@ def test_first_personal_draft_offers_self_signer_without_history(storage_workspa
     assert not options.branding
     signer = _as_signer_workspace_user(case, case.owner, case.workflow.add_self_signer, request.id, case.owner, "pt-BR")
     assert signer.name == "Titular" and signer.email == case.owner
+
+
+def test_workspace_drawing_requirement_cannot_be_disabled_in_a_draft(representative_draft):
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    case = representative_draft
+    signer = case.add_signer(
+        case.request.id, SignerCreate(name="Cliente", email="customer@example.test"), case.member,
+    )
+    inherited = StampCustomization(require_drawn_signature=True)
+    with SessionLocal.begin() as db:
+        request = db.scalar(select(SignatureRequestEntity).where(SignatureRequestEntity.id == case.request.id))
+        request.stamp_customization_snapshot = inherited.model_dump(mode="json")
+        _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
+
+    save = case.workflow.save_stamp_configuration
+    for actor, payload in (
+        (case.owner, StampConfiguration(customization=StampCustomization())),
+        (case.member, StampConfiguration(signer_customizations={signer.id: StampCustomization()})),
+    ):
+        with pytest.raises(WorkflowError) as denied:
+            case.as_user(actor, save, case.request.id, actor, payload)
+        assert denied.value.status_code == 403
+
+    saved = case.as_user(
+        case.member, save, case.request.id, case.member,
+        StampConfiguration(signer_customizations={signer.id: inherited.model_copy(update={"display_variant": "minimal"})}),
+    )
+    assert saved.customization.require_drawn_signature
+    assert saved.signer_customizations[signer.id].display_variant == "minimal"
+    assert saved.signer_customizations[signer.id].require_drawn_signature
