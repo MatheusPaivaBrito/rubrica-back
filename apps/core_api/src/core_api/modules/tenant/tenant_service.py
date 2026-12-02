@@ -24,7 +24,7 @@ from core_api.modules.tenant.user_client import invite_auth_user, resolve_auth_u
 from shared_kernel.time.datetime_service import DateTimeService
 from core_api.modules.tenant.tenant_schema import (
     TenantBusinessConversion,
-    TenantCreate,
+    PersonalTenantCreate,
     TenantMemberCreate,
     TenantMemberInvitation,
     TenantMemberRead,
@@ -196,10 +196,17 @@ class TenantService:
 
     def create_personal_after_suspension(
         self,
-        payload: TenantCreate,
+        payload: PersonalTenantCreate,
         subject: str,
         user_id: str | None,
     ) -> TenantRead:
+        from core_api.modules.signature_request.identity_client import identity_summary
+
+        if not payload.country_code:
+            raise WorkflowError("Choose the country for your personal workspace", 422)
+        document = identity_summary(subject, payload.identifier_id)
+        if document.account_status != "active" or document.identifier_type in {None, "BR_CNPJ"}:
+            raise WorkflowError("A registered personal identity document is required", 422, code="personal_document_required")
         try:
             auth_user_uuid = UUID(user_id) if user_id else None
         except ValueError:
@@ -221,8 +228,6 @@ class TenantService:
             for workspace, member in memberships:
                 if workspace.kind == "personal" and member.status == "active":
                     return self._read(workspace, member.role)
-            if not payload.country_code:
-                raise WorkflowError("Choose the country for your personal workspace", 422)
             tenant = TenantEntity(
                 name=payload.name.strip(),
                 slug=_public_slug(),
@@ -254,28 +259,6 @@ class TenantService:
             )
             db.flush()
             return self._read(tenant, member.role)
-
-    def create(self, payload: TenantCreate, subject: str) -> TenantRead:
-        with SessionLocal.begin() as db:
-            tenant = TenantEntity(
-                name=payload.name.strip(),
-                slug=_public_slug(),
-                status="active",
-                default_locale=payload.default_locale,
-                country_code=payload.country_code,
-                timezone=payload.timezone,
-                currency=payload.currency,
-            )
-            db.add(tenant)
-            try:
-                db.flush()
-            except IntegrityError as exc:
-                raise WorkflowError("Tenant slug is already in use", 409) from exc
-            member = TenantMemberEntity(tenant_id=tenant.id, auth_user_id=subject.lower(), role="admin")
-            db.add(member)
-            db.add(BillingAccountEntity(tenant_id=tenant.id, status="not_configured"))
-            db.flush()
-            return self._read(tenant, "admin")
 
     def add_member(self, tenant_id: UUID, payload: TenantMemberCreate, subject: str) -> None:
         with SessionLocal.begin() as db:

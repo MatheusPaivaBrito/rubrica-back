@@ -5,7 +5,7 @@ from core_api.infrastructure.auth_context import AuthContext, require_permission
 from core_api.infrastructure.settings import settings
 from core_api.modules.tenant.tenant_schema import (
     TenantBusinessConversion,
-    TenantCreate,
+    PersonalTenantCreate,
     TenantDocumentScopeUpdate,
     TenantMemberCreate,
     TenantMemberAccessUpdate,
@@ -63,23 +63,19 @@ async def tenant_access_state(
     return tenant_service.access_state(context.subject)
 
 
+@router.post("", response_model=TenantRead, status_code=status.HTTP_201_CREATED)
 @router.post(
     "/personal-after-suspension",
     response_model=TenantRead,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_personal_tenant_after_suspension(
-    payload: TenantCreate,
+def create_personal_tenant_after_suspension(
+    payload: PersonalTenantCreate,
     context: AuthContext = Depends(require_permission("documents:write")),
 ) -> TenantRead:
     return tenant_service.create_personal_after_suspension(
         payload, context.subject, context.user_id
     )
-
-
-@router.post("", response_model=TenantRead, status_code=status.HTTP_201_CREATED)
-async def create_tenant(payload: TenantCreate, context: AuthContext = Depends(require_permission("documents:write"))) -> TenantRead:
-    return tenant_service.create(payload, context.subject)
 
 
 @router.post("/{tenant_id}/members", status_code=status.HTTP_204_NO_CONTENT)
