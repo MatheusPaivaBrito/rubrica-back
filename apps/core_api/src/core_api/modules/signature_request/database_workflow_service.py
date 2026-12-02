@@ -14,6 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import and_, false, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from core_api.infrastructure.workspace_scope import dashboard_workspace
 from core_api.infrastructure.auth_context import active_auth_context
 from core_api.infrastructure.database.connection import SessionLocal
 from core_api.infrastructure.settings import settings
@@ -118,7 +119,7 @@ class DatabaseSignatureWorkflowService:
                     TenantEntity.deleted_at.is_(None),
                 )
             )
-            if tenant is None:
+            if tenant is None or dashboard_workspace.get() not in {None, tenant.id}:
                 raise WorkflowError("Tenant not found", 404)
             member = tenant_service.require_role(
                 db, tenant.id, payload.created_by, {"admin", "member"}
@@ -245,6 +246,8 @@ class DatabaseSignatureWorkflowService:
                 DocumentEntity.deleted_at.is_(None),
                 or_(membership, tenant_service.organization_admin_access(DocumentEntity.tenant_id, actor_id)),
             ).order_by(DocumentEntity.created_at.desc(), DocumentEntity.id.desc())
+            if (workspace := dashboard_workspace.get()) is not None:
+                statement = statement.where(DocumentEntity.tenant_id == workspace)
             return [self._document_read(db, item) for item in db.scalars(statement).all() if self._can_list_export(db, item.tenant_id, actor_id)]
 
     def get_document(self, document_id: str, actor_id: str) -> DocumentRead:
@@ -484,6 +487,8 @@ class DatabaseSignatureWorkflowService:
                 SignatureRequestEntity.deleted_at.is_(None), DocumentEntity.deleted_at.is_(None),
                 or_(membership, tenant_service.organization_admin_access(DocumentEntity.tenant_id, actor_id)),
             ).order_by(SignatureRequestEntity.created_at.desc(), SignatureRequestEntity.id.desc())
+            if (workspace := dashboard_workspace.get()) is not None:
+                statement = statement.where(DocumentEntity.tenant_id == workspace)
             return [self._request_read(db, item) for item in db.scalars(statement).all() if self._can_list_export(db, self._document(db, item.document_id).tenant_id, actor_id)]
 
     def get_request(self, request_id: str, actor_id: str) -> SignatureRequestRead:
@@ -1484,6 +1489,8 @@ class DatabaseSignatureWorkflowService:
                 return self._signer_read(signer)
             company_id = self._resolve_representation(db, request, signer, auth_user_id, represented_tenant_id)
             company = self._require_represented_company(db, auth_user_id, company_id)
+            if company is None and signer_identity.identifier_type == "BR_CNPJ":
+                raise WorkflowError("A personal identity document is required to sign in your own name", 409)
             abandoned_artifact = None
             if operation is not None:
                 previous_company = (operation.evidence_json or {}).get("represented_tenant_id")
@@ -2115,6 +2122,8 @@ class DatabaseSignatureWorkflowService:
         except ValueError as exc:
             raise WorkflowError("Document not found", 404) from exc
         statement = select(DocumentEntity).where(DocumentEntity.id == value, DocumentEntity.deleted_at.is_(None))
+        if (workspace := dashboard_workspace.get()) is not None:
+            statement = statement.where(DocumentEntity.tenant_id == workspace)
         item = db.scalar(statement.with_for_update() if lock else statement)
         if item is None:
             raise WorkflowError("Document not found", 404)
@@ -2126,6 +2135,10 @@ class DatabaseSignatureWorkflowService:
         except ValueError as exc:
             raise WorkflowError("Signature request not found", 404) from exc
         statement = select(SignatureRequestEntity).where(SignatureRequestEntity.id == value, SignatureRequestEntity.deleted_at.is_(None))
+        if (workspace := dashboard_workspace.get()) is not None:
+            statement = statement.where(SignatureRequestEntity.document_id.in_(
+                select(DocumentEntity.id).where(DocumentEntity.tenant_id == workspace)
+            ))
         item = db.scalar(statement.with_for_update() if lock else statement)
         if item is None:
             raise WorkflowError("Signature request not found", 404)

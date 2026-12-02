@@ -75,6 +75,15 @@ Owns product state and the authoritative business audit trail.
 
 Tenants can be personal or business. A business tenant protects and masks its CNPJ and may have multiple members; authorization always combines the Auth capability, active tenant membership and the local tenant role. Public account/tenant slugs are opaque locators, never authorization.
 
+### Accounts, workspaces and signing identity
+
+- Every account belongs to a person. The account owns the person's name, verified e-mail, country, CPF and other personal identity documents. An account may be linked to multiple workspaces and retains its identity across those memberships.
+- Workspaces are personal or business. The CNPJ is registered on the business workspace. An invitation to a business workspace links the person's account to it. If an invited person later creates a personal workspace, reuse the account profile and ask only for data that is missing.
+- A business organization can have a headquarters workspace and branch workspaces where the plan permits. Each business workspace has its own CNPJ. Organization administrators manage the headquarters and its branches. Branch managers and members exercise their assigned permissions within their workspace.
+- Stamp branding and member permissions belong to the business workspace. The organization defines its visual defaults, a branch may use its own logo through delegated permissions, and per-request stamp or logo changes depend on the permissions granted to the member. The person's account remains the same across these roles and configurations.
+- Each uploaded PDF and signature request belongs to one workspace. The selected workspace scopes the dashboard, document operations and associated billing. A signing invitation grants access to that request under its own authorization rules and leaves the document in the owning workspace.
+- Signing identity depends on whom the signatory represents. A person signing in their own name uses their CPF. A person representing a business workspace uses its CNPJ as the represented identity and remains identifiable as the individual signer. The business workspace administrator sets whether a member may sign in their own name there.
+
 Business signatures distinguish a person signing for themselves from a person explicitly representing an organization. Membership alone never implies representation. Issuer and representation data are frozen as masked snapshots when a request is opened. Corporate seals remain unavailable until an appropriate organizational credential provider and legal/security policy exist.
 
 ### Documents

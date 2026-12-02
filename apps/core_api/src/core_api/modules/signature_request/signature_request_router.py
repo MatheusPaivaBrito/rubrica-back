@@ -36,8 +36,10 @@ from core_api.modules.signature_request.database_workflow_service import databas
 from core_api.modules.signature_request.notification_client import SignatureInvitationDeliveryError
 from core_api.modules.signature_request.identity_client import identity_summary
 
+from core_api.infrastructure.workspace_scope import bind_dashboard_workspace
 
-router = APIRouter()
+
+router = APIRouter(dependencies=[Depends(bind_dashboard_workspace)])
 
 
 @router.get("/tenants/{tenant_id}/signer-contacts", response_model=list[SignerContactRead], tags=["signature requests - query"])

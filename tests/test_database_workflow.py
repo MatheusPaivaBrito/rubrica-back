@@ -4787,3 +4787,65 @@ def test_external_representation_revoked_during_pdf_write_can_retry_personally(s
     assert len(operations) == len(signatures) == used == 1
     assert operations[0].id != old_operation
     assert signatures[0].evidence_json["represented_tenant_id"] is None
+
+
+def test_dashboard_scopes_documents_and_requests_even_when_account_administers_both(storage_workspaces, monkeypatch):
+    from core_api.modules.signature_request import signature_request_router
+    from toolbox.seeds.staging_workspace_scenarios import _fixture_cnpj
+
+    case = storage_workspaces
+    monkeypatch.setattr(signature_request_router, "workflow_service", case.workflow)
+    monkeypatch.setattr(auth_context, "_resolve_context", lambda _: auth_context.AuthContext(
+        subject=case.owner, roles=frozenset(), permission_keys=frozenset({"*"}),
+    ))
+    with SessionLocal.begin() as db:
+        business = db.get(TenantEntity, case.foreign_id)
+        encrypted, lookup, masked = protect_cnpj(_fixture_cnpj(case.foreign_id.int % 1_000_000))
+        business.kind, business.legal_name = "business", "QA Enterprise"
+        business.registration_country, business.registration_type = "BR", "BR_CNPJ"
+        business.registration_value_encrypted, business.registration_lookup_hmac = encrypted, lookup
+        business.registration_masked = masked
+        db.add(TenantMemberEntity(tenant_id=business.id, auth_user_id=case.owner, role="admin", status="active"))
+        db.add(BillingAccountEntity(tenant_id=business.id, status="active", current_product_code="rubrica_team"))
+    personal = case.workflow.create_document(case.payload, case.pdf)
+    business = case.workflow.create_document(case.payload.model_copy(update={"organization_id": f"qa-{case.foreign_id}"}), case.pdf)
+    personal_request = _qa_create_signature_request(case, personal)
+    business_request = _qa_create_signature_request(case, business)
+    headers = {"Authorization": f"Bearer {case.owner}"}
+    with TestClient(core_app) as http:
+        for workspace, document, request in (
+            (case.tenant_id, personal, personal_request),
+            (case.foreign_id, business, business_request),
+        ):
+            params = {"workspace_id": str(workspace)}
+            assert [row["id"] for row in http.get("/documents", params=params, headers=headers).json()] == [str(document.id)]
+            assert [row["id"] for row in http.get("/signature-requests", params=params, headers=headers).json()] == [str(request.id)]
+        personal_scope = {"workspace_id": str(case.tenant_id)}
+        assert http.get(f"/documents/{business.id}/preview", params=personal_scope, headers=headers).status_code == 404
+        assert http.delete(f"/documents/{business.id}", params=personal_scope, headers=headers).status_code == 404
+        assert http.get(f"/signature-requests/{business_request.id}/signers", params=personal_scope, headers=headers).status_code == 404
+        assert http.get(f"/documents/{business.id}/preview", params={"workspace_id": str(case.foreign_id)}, headers=headers).content == case.pdf
+
+
+def test_personal_signature_keeps_issuer_out_of_pdf_stamp(extended_signing_round):
+    round_ = extended_signing_round
+    with SessionLocal.begin() as db:
+        request = db.get(SignatureRequestEntity, round_.request.id)
+        request.issuer_snapshot = {
+            "legal_name": "QA Issuing Enterprise",
+            "registration_type": "BR_CNPJ",
+            "registration_masked": "0000-81",
+        }
+    workflow = round_.case.workflow
+    workflow.sign(round_.token, round_.first, True, round_.stamp)
+    _, signatures, _ = _extended_signature_rows(round_)
+    evidence = signatures[0].evidence_json
+    assert evidence["identity_document_type"] == "BR_CPF"
+    assert evidence["issuer_snapshot"]["legal_name"] == "QA Issuing Enterprise"
+    assert evidence["representation_snapshot"] is None
+    with round_.case.storage.get(signatures[0].artifact_storage_key) as pdf:
+        signed = PdfReader(pdf)
+        stamp_text = signed.pages[0].extract_text()
+    assert "CPF" in stamp_text
+    assert "CNPJ" not in stamp_text
+    assert "QA Issuing Enterprise" not in stamp_text

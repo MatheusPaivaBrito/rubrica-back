@@ -13,8 +13,10 @@ from core_api.infrastructure.pdf_response import PDFStreamingResponse
 from core_api.modules.signature_request.database_workflow_service import database_workflow_service as workflow_service
 from core_api.modules.signature_request.workflow_service import WorkflowError
 
+from core_api.infrastructure.workspace_scope import bind_dashboard_workspace
 
-router = APIRouter(prefix="/documents")
+
+router = APIRouter(prefix="/documents", dependencies=[Depends(bind_dashboard_workspace)])
 
 
 @router.get("", response_model=list[DocumentRead], tags=["documents - query"])
