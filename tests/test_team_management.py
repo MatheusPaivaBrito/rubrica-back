@@ -132,7 +132,7 @@ def test_downgrade_to_essential_automatically_keeps_only_administrator(team_db):
 
 def test_suspended_member_can_create_personal_workspace_without_restoring_business_access(team_db, monkeypatch):
     monkeypatch.setattr(identity_client, "identity_summary", lambda *_, **_options: identity_client.IdentitySummary(
-        account_status="active", identifier_type="BR_CPF", issuing_country="BR",
+        account_status="active", identifier_type="BR_CPF", issuing_country="BR", name="Member 1", country_code="BR",
     ))
     factory, tenant_id, _ = team_db
     with factory.begin() as db:
@@ -162,7 +162,7 @@ def test_suspended_member_can_create_personal_workspace_without_restoring_busine
 
 def test_personal_reactivation_recovers_account_with_no_workspace(team_db, monkeypatch):
     monkeypatch.setattr(identity_client, "identity_summary", lambda *_, **_options: identity_client.IdentitySummary(
-        account_status="active", identifier_type="PASSPORT", issuing_country="US",
+        account_status="active", identifier_type="PASSPORT", issuing_country="US", name="Personal", country_code="JP",
     ))
     service = module.tenant_service
     business_member = "member0@example.local"
@@ -175,11 +175,11 @@ def test_personal_reactivation_recovers_account_with_no_workspace(team_db, monke
     assert {workspace.kind for workspace in service.list_for(business_member)} == {"business", "personal"}
     subject = "outsider@example.local"
     assert service.access_state(subject).can_create_personal_tenant
-    with pytest.raises(WorkflowError, match="Choose the country"):
-        service.create_personal_after_suspension(TenantCreate(name="Outsider"), subject, None)
     payload = TenantCreate(name="Outsider", country_code="JP", currency="USD")
     personal = service.create_personal_after_suspension(payload, subject, None)
     assert personal.currency == "JPY"
+    assert personal.name == "Personal"
+    assert personal.country_code == "JP"
     assert service.create_personal_after_suspension(payload, subject, None).id == personal.id
     assert [tenant.id for tenant in service.list_for(subject)] == [personal.id]
 
@@ -933,3 +933,17 @@ def test_workspace_export_access_ends_at_the_exact_deadline(team_db, monkeypatch
                 service.require_role(db, tenant_id, admin, {"admin"}, allow_export=True)
             assert failure.value.status_code == 410
     assert bool(service.list_for(admin)) is expected
+
+
+@pytest.mark.parametrize(("name", "country"), [(None, "BR"), ("Member", None), ("  ", None)])
+def test_incomplete_account_profile_cannot_create_personal_workspace(team_db, monkeypatch, name, country):
+    monkeypatch.setattr(identity_client, "identity_summary", lambda *_, **_options: identity_client.IdentitySummary(
+        account_status="active", identifier_type="BR_CPF", name=name, country_code=country,
+    ))
+    subject = "legacy-member@example.local"
+    with pytest.raises(WorkflowError) as denied:
+        module.tenant_service.create_personal_after_suspension(
+            TenantCreate(name="Untrusted name", country_code="BR"), subject, None,
+        )
+    assert denied.value.code == "personal_profile_required"
+    assert module.tenant_service.list_for(subject) == []

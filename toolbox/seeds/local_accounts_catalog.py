@@ -24,6 +24,14 @@ ACCOUNTS = (
 )
 
 # Journal entries preserve their order so synthetic identity numbers stay stable.
+PERSONAL_PROFILE_SCENARIOS = {
+    "perfil-completo": frozenset(),
+    "perfil-sem-nome": frozenset({"name"}),
+    "perfil-sem-pais": frozenset({"country"}),
+    "perfil-sem-documento": frozenset({"document"}),
+    "perfil-incompleto": frozenset({"name", "country", "document"}),
+}
+
 STAGING_SCENARIOS = (
     ("sem-workspace", "Conta antiga sem workspace"),
     ("ex-membro-sem-pessoal", "Desligado do último workspace, sem espaço pessoal"),
@@ -51,6 +59,7 @@ STAGING_SCENARIOS = (
     ("upgrade-empresa", "Workspace pessoal com PDF para upgrade empresarial"),
     ("virada-ciclo", "Membro com assento ativo para testar retirada na virada"),
     ("encerramento", "Administrador de workspace descartável para encerramento"),
+    *((key, f"Workspace pessoal · {key}") for key in PERSONAL_PROFILE_SCENARIOS),
 )
 
 

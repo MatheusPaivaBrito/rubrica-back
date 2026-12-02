@@ -203,14 +203,15 @@ class TenantService:
     ) -> TenantRead:
         from core_api.modules.signature_request.identity_client import identity_summary
 
-        if not payload.country_code:
-            raise WorkflowError("Choose the country for your personal workspace", 422)
         try:
             document = identity_summary(subject, personal_only=True)
         except (httpx.HTTPError, ValueError, AttributeError):
             raise WorkflowError("Identity verification is temporarily unavailable", 503) from None
         if document.account_status != "active" or document.identifier_type in {None, "BR_CNPJ"}:
             raise WorkflowError("A registered personal identity document is required", 422, code="personal_document_required")
+        name = (document.name or "").strip()
+        if len(name) < 2 or not document.country_code:
+            raise WorkflowError("Complete your account name and country", 422, code="personal_profile_required")
         try:
             auth_user_uuid = UUID(user_id) if user_id else None
         except ValueError:
@@ -233,13 +234,13 @@ class TenantService:
                 if workspace.kind == "personal" and member.status == "active":
                     return self._read(workspace, member.role)
             tenant = TenantEntity(
-                name=payload.name.strip(),
+                name=name[:160],
                 slug=_public_slug(),
                 status="active",
                 default_locale=payload.default_locale,
-                country_code=payload.country_code,
+                country_code=document.country_code,
                 timezone=payload.timezone,
-                currency=billing_currency_for_country(payload.country_code),
+                currency=billing_currency_for_country(document.country_code),
                 kind="personal",
             )
             db.add(tenant)

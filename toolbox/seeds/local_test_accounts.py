@@ -91,6 +91,9 @@ def _ensure_test_cpf(database, user: UserEntity, index: int) -> None:
 
 
 def _auth_users(password: str, accounts=ACCOUNTS) -> dict[str, UUID]:
+    from toolbox.seeds.local_accounts_catalog import PERSONAL_PROFILE_SCENARIOS, staging_email
+
+    missing_by_email = {staging_email(key): missing for key, missing in PERSONAL_PROFILE_SCENARIOS.items()}
     result: dict[str, UUID] = {}
     with AuthSessionLocal.begin() as database:
         for index, (email, name) in enumerate(accounts, start=1):
@@ -110,6 +113,10 @@ def _auth_users(password: str, accounts=ACCOUNTS) -> dict[str, UUID]:
             user.mfa_pending_secret_ciphertext = None
             user.mfa_last_used_step = None
             country, _, locale = STAGING_CHECKOUT_MARKETS.get(email, ("BR", "BRL", "pt-BR"))
+            missing = missing_by_email.get(email, frozenset())
+            user.country_code = None if "country" in missing else country
+            if "name" in missing:
+                user.name = None
             user.preferred_locale = locale
             role = database.scalar(
                 select(UserRoleEntity).where(
@@ -119,7 +126,12 @@ def _auth_users(password: str, accounts=ACCOUNTS) -> dict[str, UUID]:
             )
             if role is None:
                 database.add(UserRoleEntity(user_id=user.id, role="signature_admin"))
-            if country == "BR":
+            if "document" in missing:
+                for identifier in database.scalars(select(UserIdentifierEntity).where(
+                    UserIdentifierEntity.user_id == user.id,
+                )):
+                    database.delete(identifier)
+            elif country == "BR":
                 _ensure_test_cpf(database, user, 10_000 if email in STAGING_CHECKOUT_MARKETS else index)
             elif database.scalar(select(UserIdentifierEntity.id).where(
                 UserIdentifierEntity.user_id == user.id,

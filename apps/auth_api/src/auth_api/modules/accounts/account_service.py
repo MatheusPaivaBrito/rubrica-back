@@ -14,6 +14,7 @@ from auth_api.modules.accounts.tenant_client import provision_account_tenant
 from auth_api.modules.accounts.notification_client import request_account_email
 from auth_api.modules.users.passwords import hash_password
 from auth_api.modules.users.user_entity import AccountTokenEntity, UserEntity
+from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
 from auth_api.modules.users.user_identifier_service import add_identifier
 from shared_kernel.email_templates import (
     account_activation_email,
@@ -45,6 +46,14 @@ class AccountService:
                 database.add(user)
                 database.flush()
                 database.add(UserRoleEntity(user_id=user.id, role="signature_operator"))
+            if not user.is_active and len((user.name or "").strip()) < 2:
+                user.name = payload.name
+            if not user.is_active and not database.scalar(select(UserIdentifierEntity.id).where(
+                UserIdentifierEntity.user_id == user.id,
+                UserIdentifierEntity.identifier_type != "BR_CNPJ",
+                UserIdentifierEntity.verification_status != "legacy",
+                UserIdentifierEntity.deleted_at.is_(None),
+            ).limit(1)):
                 add_identifier(
                     database, user_id=user.id,
                     issuing_country=payload.identity_document_country,
@@ -53,12 +62,12 @@ class AccountService:
                 )
                 database.flush()
             if not user.is_active:
-                token = self._issue_token(database, user, "verify_email", settings.AUTH_EMAIL_VERIFICATION_TTL_SECONDS)
+                token = self._issue_token(database, user, "verify_member_email", settings.AUTH_EMAIL_VERIFICATION_TTL_SECONDS)
                 activation_sent = True
             else:
                 token = None
         if token:
-            self._send_verification(user.email, token, name=user.name, locale=user.preferred_locale)
+            self._send_verification(user.email, token, name=user.name, locale=user.preferred_locale, country_required=not user.country_code)
         return InternalMemberInvitationResult(user_id=str(user.id), email=user.email, activation_sent=activation_sent)
 
     def register(self, payload: PublicRegistration) -> None:
@@ -66,6 +75,7 @@ class AccountService:
             user = UserEntity(
                 name=payload.name.strip(),
                 email=payload.email.strip().lower(),
+                country_code=payload.country_code,
                 # A non-recoverable placeholder preserves the non-null database
                 # invariant until the e-mail owner chooses the initial password.
                 password_hash=hash_password(token_urlsafe(48)),
@@ -115,17 +125,15 @@ class AccountService:
             user = self._user_by_email(database, email)
             if user is None or user.email_verified:
                 return
-            token = self._issue_token(
-                database,
-                user,
-                "verify_email",
-                settings.AUTH_EMAIL_VERIFICATION_TTL_SECONDS,
-            )
+            prior_purpose = database.scalar(select(AccountTokenEntity.purpose).where(
+                AccountTokenEntity.user_id == user.id,
+                AccountTokenEntity.purpose.in_(("verify_email", "verify_member_email", "verify_signer_email")),
+            ).order_by(AccountTokenEntity.created_at.desc()).limit(1)) or "verify_email"
+            token = self._issue_token(database, user, prior_purpose, settings.AUTH_EMAIL_VERIFICATION_TTL_SECONDS)
         self._send_verification(
-            user.email,
-            token,
-            name=user.name,
-            locale=user.preferred_locale,
+            user.email, token, name=user.name, locale=user.preferred_locale,
+            country_required=prior_purpose == "verify_member_email" and not user.country_code,
+            identity_required=prior_purpose == "verify_signer_email",
         )
 
     def invite_signer(self, payload) -> InternalMemberInvitationResult:
@@ -147,9 +155,9 @@ class AccountService:
         self._send_verification(user.email, token, name=user.name, locale=user.preferred_locale, identity_required=True)
         return InternalMemberInvitationResult(user_id=str(user.id), email=user.email, activation_sent=True)
 
-    def verify_email(self, raw_token: str, new_password: str, *, identity_document_type: str | None = None, identity_document_country: str | None = None, identity_document_value: str | None = None) -> None:
+    def verify_email(self, raw_token: str, new_password: str, *, identity_document_type: str | None = None, identity_document_country: str | None = None, identity_document_value: str | None = None, country_code: str | None = None) -> None:
         with SessionLocal.begin() as database:
-            token = self._consume_token(database, raw_token, ("verify_email", "verify_signer_email"))
+            token = self._consume_token(database, raw_token, ("verify_email", "verify_signer_email", "verify_member_email"))
             user = database.get(UserEntity, token.user_id)
             if user is None:
                 raise InvalidAccountTokenError
@@ -157,6 +165,18 @@ class AccountService:
                 if not identity_document_type or not identity_document_country or not identity_document_value:
                     raise AccountConflictError("CPF is required to activate a signer account")
                 add_identifier(database, user_id=user.id, issuing_country=identity_document_country, identifier_type=identity_document_type, value=identity_document_value)
+            if token.purpose == "verify_member_email":
+                if not (user.country_code or country_code):
+                    raise AccountConflictError("Account country is required for activation")
+                if not database.scalar(select(UserIdentifierEntity.id).where(
+                    UserIdentifierEntity.user_id == user.id,
+                    UserIdentifierEntity.identifier_type != "BR_CNPJ",
+                    UserIdentifierEntity.verification_status != "legacy",
+                    UserIdentifierEntity.deleted_at.is_(None),
+                ).limit(1)):
+                    raise AccountConflictError("Personal identity document is required for activation")
+            if country_code and not user.country_code:
+                user.country_code = country_code
             user.password_hash = hash_password(new_password)
             user.email_verified = True
             user.is_active = True
@@ -215,8 +235,9 @@ class AccountService:
         name: str | None = None,
         locale: str = "en",
         identity_required: bool = False,
+        country_required: bool = False,
     ) -> None:
-        query = urlencode({"token": token, **({"returnUrl": return_url} if return_url else {}), **({"identity": "required"} if identity_required else {})})
+        query = urlencode({"token": token, **({"returnUrl": return_url} if return_url else {}), **({"identity": "required"} if identity_required else {}), **({"country": "required"} if country_required else {})})
         url = f"{settings.AUTH_PUBLIC_WEB_URL.rstrip('/')}/verify-email?{query}"
         request_account_email(
             recipient=email,

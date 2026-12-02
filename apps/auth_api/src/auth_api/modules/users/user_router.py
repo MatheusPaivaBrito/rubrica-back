@@ -14,7 +14,8 @@ from auth_api.modules.users.user_entity import UserEntity
 from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
 from auth_api.modules.users.user_identifier_service import InvalidIdentifierError, add_identifier, validate_identifier
 from hmac import compare_digest, new as hmac_new
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from shared_kernel.localization import normalize_country_code
 from uuid import UUID
 from auth_api.modules.users.user_schema import (
     UserCreate,
@@ -227,8 +228,10 @@ async def identity_summary(
             order.insert(0, (UserIdentifierEntity.id == user.preferred_identifier_id).desc())
         identifier = database.scalar(identifiers.order_by(*order).limit(1))
         if identifier is None:
-            return UserIdentitySummary(account_status=account_status)
+            return UserIdentitySummary(account_status=account_status, name=user.name, country_code=user.country_code)
         return UserIdentitySummary(
+            name=user.name,
+            country_code=user.country_code,
             account_status=account_status,
             identifier_type=identifier.identifier_type,
             issuing_country=identifier.issuing_country,
@@ -315,6 +318,40 @@ async def update_my_preferences(
             is_active=item.is_active,
             preferred_locale=item.preferred_locale,
         )
+
+
+class PersonalProfile(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=180)
+    country_code: str | None = None
+
+    _normalize_country = field_validator("country_code", mode="before")(normalize_country_code)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+@router.get("/me/personal-profile", response_model=PersonalProfile)
+def personal_profile(session: SessionRead = Depends(require_mfa_session)):
+    with SessionLocal() as db:
+        user = db.scalar(select(UserEntity).filter_by(email=session.subject, is_active=True, email_verified=True, deleted_at=None))
+        if user is None:
+            raise HTTPException(status_code=403, detail="An active verified account is required")
+        return PersonalProfile(name=user.name if user.name and len(user.name.strip()) >= 2 else None, country_code=user.country_code)
+
+
+@router.patch("/me/personal-profile", response_model=PersonalProfile)
+def complete_personal_profile(payload: PersonalProfile, session: SessionRead = Depends(require_mfa_session)):
+    with SessionLocal.begin() as db:
+        user = db.scalar(select(UserEntity).filter_by(email=session.subject, is_active=True, email_verified=True, deleted_at=None).with_for_update())
+        if user is None:
+            raise HTTPException(status_code=403, detail="An active verified account is required")
+        if payload.name and len((user.name or "").strip()) < 2:
+            user.name = payload.name
+        if payload.country_code and not user.country_code:
+            user.country_code = payload.country_code
+        return PersonalProfile(name=user.name if user.name and len(user.name.strip()) >= 2 else None, country_code=user.country_code)
 
 
 @router.get("/me/identifiers", response_model=list[UserIdentifierRead])

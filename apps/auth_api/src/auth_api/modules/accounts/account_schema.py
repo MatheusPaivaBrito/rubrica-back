@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from auth_api.modules.users.passwords import validate_password_length
 
@@ -48,7 +48,7 @@ def validate_new_password(value: str) -> str:
 class PublicRegistration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=2, max_length=180)
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=180)]
     email: str = Field(
         min_length=5, max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
     )
@@ -77,6 +77,8 @@ class PublicRegistration(BaseModel):
 
     @model_validator(mode="after")
     def validate_identity_fields(self) -> "PublicRegistration":
+        if self.identity_document_type == "BR_CNPJ":
+            raise ValueError("A personal document is required to register an account")
         validate_identifier(self.identity_document_type, self.identity_document_value)
         return self
 
@@ -88,7 +90,7 @@ class AccountActionAccepted(BaseModel):
 class InternalMemberInvitation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=2, max_length=180)
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=180)]
     email: str = Field(min_length=5, max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     identity_document_type: IdentityDocumentType
     identity_document_country: str
@@ -108,6 +110,8 @@ class InternalMemberInvitation(BaseModel):
     @model_validator(mode="after")
     def validate_invitation_identity(self) -> "InternalMemberInvitation":
         self.identity_document_type = normalize_identifier_type(self.identity_document_type)
+        if self.identity_document_type == "BR_CNPJ":
+            raise ValueError("A personal document is required for a member invitation")
         validate_identifier(self.identity_document_type, self.identity_document_value)
         return self
 
@@ -137,6 +141,9 @@ class EmailVerification(BaseModel):
     identity_document_type: IdentityDocumentType | None = None
     identity_document_country: str | None = None
     identity_document_value: str | None = Field(default=None, min_length=4, max_length=80)
+
+    country_code: str | None = None
+    _normalize_country = field_validator("country_code", mode="before")(normalize_country_code)
 
     _validate_new_password = field_validator("new_password")(validate_new_password)
 

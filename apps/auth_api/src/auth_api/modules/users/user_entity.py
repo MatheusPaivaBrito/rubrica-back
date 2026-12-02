@@ -16,6 +16,7 @@ class UserEntity(BaseEntity):
         String(32), unique=True, index=True, nullable=False, default=lambda: token_urlsafe(18)
     )
     name: Mapped[str | None] = mapped_column(String(180), index=True)
+    country_code: Mapped[str | None] = mapped_column(String(2))
     preferred_locale: Mapped[str] = mapped_column(
         String(10), default="en", server_default="en", nullable=False, index=True
     )

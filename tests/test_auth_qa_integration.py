@@ -979,3 +979,37 @@ def test_qa_log_19_distinct_challenges_cannot_reuse_one_totp_step(qa, qa_mfa_clo
     with SessionLocal() as db:
         events = db.scalars(select(MfaSecurityEventEntity.action).filter_by(user_id=user.id)).all()
         assert sorted(events) == ["mfa.challenge_failed", "mfa.challenge_succeeded"]
+
+
+def test_personal_profile_only_fills_missing_fields_of_authenticated_account(qa):
+    authenticated = login(qa)
+    assert authenticated.status_code == 200
+    headers = bearer(authenticated.json()["access_token"])
+    path = "/users/me/personal-profile"
+    assert qa.http.get(path, headers=headers).json() == {"name": None, "country_code": None}
+    result = qa.http.patch(path, headers=headers, json={"name": "  Maria QA ", "country_code": "jp"})
+    assert result.json() == {"name": "Maria QA", "country_code": "JP"}
+    unchanged = qa.http.patch(path, headers=headers, json={"name": "Another name", "country_code": "BR"})
+    assert unchanged.json() == result.json()
+    with SessionLocal() as db:
+        assert db.get(UserEntity, qa.users[1].id).country_code is None
+
+
+def test_member_activation_requires_account_country_and_preserves_document_country(qa):
+    from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
+    from auth_api.modules.users.user_identifier_service import add_identifier
+
+    with SessionLocal.begin() as db:
+        user = db.get(UserEntity, qa.users[0].id)
+        user.name = "Invited member"
+        user.is_active = user.email_verified = False
+        add_identifier(db, user_id=user.id, issuing_country="BR", identifier_type="PASSPORT", value=uuid4().hex)
+        token = accounts.account_service._issue_token(db, user, "verify_member_email", 120)
+    payload = {"token": token, "new_password": NEW_PASSWORD}
+    assert qa.http.post("/auth/verify-email", json=payload).status_code == 409
+    assert qa.http.post("/auth/verify-email", json={**payload, "country_code": "JP"}).status_code == 200
+    with SessionLocal() as db:
+        user = db.get(UserEntity, qa.users[0].id)
+        identifier = db.scalar(select(UserIdentifierEntity).filter_by(user_id=user.id))
+        assert (user.name, user.country_code, user.email_verified) == ("Invited member", "JP", True)
+        assert identifier.issuing_country == "BR"

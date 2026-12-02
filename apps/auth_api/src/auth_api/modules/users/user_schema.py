@@ -103,6 +103,8 @@ class UserIdentifierRead(BaseModel):
 
 
 class UserIdentitySummary(BaseModel):
+    name: str | None = None
+    country_code: str | None = None
     account_status: str | None = None
     identifier_type: str | None = None
     issuing_country: str | None = None

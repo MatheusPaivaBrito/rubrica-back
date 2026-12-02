@@ -103,6 +103,7 @@ def main() -> None:
         lines += ["", "## Cenários de staging"]
         groups = (
             ("Recuperação do espaço pessoal", STAGING_ACCOUNTS[:5]),
+            ("Criação de workspace a partir do perfil", STAGING_ACCOUNTS[26:]),
             ("Troca de workspace e franquia", STAGING_ACCOUNTS[5:8]),
             ("Permissões e readmissão", STAGING_ACCOUNTS[8:14]),
             ("Sede, filiais e sucessão", STAGING_ACCOUNTS[14:19]),

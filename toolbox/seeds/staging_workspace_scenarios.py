@@ -21,7 +21,7 @@ from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEnti
 from core_api.modules.tenant.tenant_identity import protect_cnpj
 from core_api.modules.tenant.tenant_schema import TenantProvision
 from shared_kernel.time.datetime_service import DateTimeService
-from toolbox.seeds.local_accounts_catalog import staging_email
+from toolbox.seeds.local_accounts_catalog import PERSONAL_PROFILE_SCENARIOS, staging_email
 from toolbox.seeds.local_test_accounts import AuthSessionLocal, CoreSessionLocal, _set_plan, require_test_environment, tenant_service
 from toolbox.seeds.scenario_pdf import scenario_pdf
 
@@ -151,6 +151,9 @@ def seed_scenarios(users: dict[str, UUID]) -> None:
             (access, "admin-sede"), (membership, "admin-sede"),
         ):
             _member(db, tenant, users, key, role="admin")
+
+        for key in PERSONAL_PROFILE_SCENARIOS:
+            _member(db, membership, users, key)
 
         for key, status in (
             ("ex-membro-sem-pessoal", "offboarded"), ("suspenso-sem-pessoal", "suspended"),

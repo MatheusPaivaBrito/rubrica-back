@@ -129,18 +129,17 @@ def test_partial_identity_document_is_rejected() -> None:
         )
 
 
-def test_public_registration_accepts_brazilian_cnpj() -> None:
-    payload = PublicRegistration(
-        name="Brazilian Company",
-        email="company@example.com",
-        preferred_locale="pt-BR",
-        country_code="BR",
-        identity_document_type="BR_CNPJ",
-        identity_document_country="BR",
-        identity_document_value="11.222.333/0001-81",
-    )
-
-    assert payload.identity_document_type == "BR_CNPJ"
+def test_public_registration_requires_personal_document_instead_of_brazilian_cnpj() -> None:
+    with pytest.raises(ValidationError, match="A personal document is required"):
+        PublicRegistration(
+            name="Brazilian Company",
+            email="company@example.com",
+            preferred_locale="pt-BR",
+            country_code="BR",
+            identity_document_type="BR_CNPJ",
+            identity_document_country="BR",
+            identity_document_value="11.222.333/0001-81",
+        )
 
 
 def test_public_registration_does_not_accept_a_password() -> None:

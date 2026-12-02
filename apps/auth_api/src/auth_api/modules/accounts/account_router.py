@@ -57,6 +57,7 @@ async def verify_email(payload: EmailVerification) -> AccountActionAccepted:
         account_service.verify_email(
             payload.token,
             payload.new_password,
+            country_code=payload.country_code,
             identity_document_type=payload.identity_document_type,
             identity_document_country=payload.identity_document_country,
             identity_document_value=payload.identity_document_value,
