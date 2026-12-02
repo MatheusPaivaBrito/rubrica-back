@@ -826,6 +826,8 @@ class DatabaseSignatureWorkflowService:
 
     @staticmethod
     def _stamp_permissions(db, tenant: TenantEntity, member: TenantMemberEntity) -> tuple[bool, bool]:
+        if tenant.kind == "personal" and member.role == "admin":
+            return True, True
         level = "configure" if member.role == "admin" else member.stamp_access
         return (
             level in {"placement", "configure"} and billing_service.custom_stamp_placement_enabled(db, tenant.id),
@@ -845,6 +847,11 @@ class DatabaseSignatureWorkflowService:
             context = active_auth_context()
             user_id = UUID(context.user_id) if context and context.user_id else None
             return StampCapabilitiesRead(
+                signature_modes=[
+                    mode for mode in SignatureMode
+                    if (mode != SignatureMode.EVIDENCE or member.role == "admin")
+                    and billing_service.signature_mode_enabled(db, tenant.id, mode.value)
+                ],
                 self_personal_signer=bool(
                     user_id and tenant and (
                         not self._personal_signer_restricted(db, tenant, actor_id.strip().lower(), user_id=user_id)
@@ -854,7 +861,7 @@ class DatabaseSignatureWorkflowService:
                 placement=placement,
                 branding=branding,
                 manage_branding=branding and member.role == "admin",
-                edit_request_logo=branding and (member.role == "admin" or member.edit_request_logo),
+                edit_request_logo=tenant.kind == "business" and branding and (member.role == "admin" or member.edit_request_logo),
             )
 
     def stamp_configuration(self, request_id: str, actor_id: str) -> StampConfiguration:
@@ -918,6 +925,12 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("This member cannot position stamps", 403)
             customization = payload.customization or defaults
             signer_customizations = payload.signer_customizations
+            if tenant.kind == "personal" and any(
+                stamp.show_logo or stamp.logo_png_data_url
+                for stamp in (payload.customization, *signer_customizations.values())
+                if stamp is not None
+            ):
+                raise WorkflowError("Company logos require a business workspace", 403)
             if defaults and defaults.require_drawn_signature and (
                 not customization.require_drawn_signature
                 or any(not stamp.require_drawn_signature for stamp in signer_customizations.values())

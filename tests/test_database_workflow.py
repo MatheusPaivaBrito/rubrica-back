@@ -4016,12 +4016,12 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
     case = representative_draft
     lookup = case.workflow.stamp_capabilities
     assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
-        "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
+        "signature_modes": ["serpro_timestamp", "serproid"], "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
     }
     with SessionLocal.begin() as db:
         _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
     assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
-        "placement": True, "branding": True, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
+        "signature_modes": ["serpro_timestamp", "serproid"], "placement": True, "branding": True, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
     }
     with SessionLocal.begin() as db:
         _qa_membership(db, case.tenant_id, case.member).stamp_access = "default"
@@ -4040,7 +4040,7 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
         )):
             member.status = "suspended"
     assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
-        "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
+        "signature_modes": ["evidence", "serpro_timestamp", "serproid"], "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
     }
 
     with SessionLocal.begin() as db:
@@ -4048,7 +4048,7 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
         account.current_product_code = "rubrica_team"
         db.scalar(select(SignatureRequestEntity).where(SignatureRequestEntity.id == case.request.id)).status = "open"
     assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
-        "placement": False, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
+        "signature_modes": [], "placement": False, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
     }
 
 
@@ -4248,11 +4248,38 @@ def test_first_personal_draft_offers_self_signer_without_history(storage_workspa
         case, case.owner, case.workflow.stamp_capabilities, request.id, case.owner,
     )
     assert options.self_personal_signer
-    assert options.placement is (product == "rubrica_base")
-    assert not options.branding
+    assert options.placement and options.branding and options.manage_branding
+    assert not options.edit_request_logo
+    expected_modes = [SignatureMode.EVIDENCE]
+    if product != "free":
+        expected_modes += [SignatureMode.SERPRO_TIMESTAMP, SignatureMode.SERPROID]
+    assert options.signature_modes == expected_modes
     signer = _as_signer_workspace_user(case, case.owner, case.workflow.add_self_signer, request.id, case.owner, "pt-BR")
     assert signer.name == "Titular" and signer.email == case.owner
     assert not signer.allow_workspace_choice
+
+
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    customization = StampCustomization(primary_color="#663399", require_drawn_signature=True)
+    position = StampPosition(signer_id=signer.id, page=1, x=0.3, y=0.5, width=0.2, height=0.1, display_variant="drawn")
+    updated = _as_signer_workspace_user(
+        case, case.owner, case.workflow.save_stamp_configuration, request.id, case.owner,
+        StampConfiguration(placements=[position], signer_customizations={signer.id: customization}),
+    )
+    assert updated.placements == [position]
+    assert updated.signer_customizations[signer.id] == customization
+    if product == "free":
+        with pytest.raises(WorkflowError, match="plan does not include"):
+            _as_signer_workspace_user(
+                case, case.owner, case.workflow.update_signer_signature_mode,
+                request.id, signer.id, case.owner, SignatureMode.SERPRO_TIMESTAMP,
+            )
+    else:
+        assert _as_signer_workspace_user(
+            case, case.owner, case.workflow.update_signer_signature_mode,
+            request.id, signer.id, case.owner, SignatureMode.SERPRO_TIMESTAMP,
+        ).signature_mode == SignatureMode.SERPRO_TIMESTAMP
 
 
 def test_workspace_drawing_requirement_cannot_be_disabled_in_a_draft(representative_draft):

@@ -222,6 +222,7 @@ class StampCustomization(BaseModel):
 
 
 class StampCapabilitiesRead(BaseModel):
+    signature_modes: list[SignatureMode] = Field(default_factory=list)
     placement: bool = False
     branding: bool = False
     manage_branding: bool = False
