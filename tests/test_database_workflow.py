@@ -4543,3 +4543,28 @@ def test_price_preview_route_restricts_stripe_catalog_to_workspace_admins(storag
         }]
     else:
         assert calls == []
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_only_workspace_admin_can_switch_a_paid_signer_to_evidence(representative_draft, admin):
+    from core_api.modules.signature_request.workflow_schema import SignatureMode, StampConfiguration
+
+    case = representative_draft
+    signer = case.add_signer(case.request.id, SignerCreate(name="QA", email="qa-mode@example.test"), case.member)
+    update_mode = case.workflow.update_signer_signature_mode
+    actor = case.owner if admin else case.member
+
+    def change(mode):
+        return case.as_user(actor, update_mode, str(case.request.id), str(signer.id), actor, mode)
+
+    assert change(SignatureMode.SERPRO_TIMESTAMP).signature_mode == SignatureMode.SERPRO_TIMESTAMP
+    case.as_user(actor, case.workflow.save_stamp_configuration, case.request.id, actor, StampConfiguration())
+    if admin:
+        assert change(SignatureMode.EVIDENCE).signature_mode == SignatureMode.EVIDENCE
+    else:
+        with pytest.raises(WorkflowError) as denied:
+            change(SignatureMode.EVIDENCE)
+        assert denied.value.status_code == 403
+    with SessionLocal() as db:
+        expected = SignatureMode.EVIDENCE if admin else SignatureMode.SERPRO_TIMESTAMP
+        assert db.get(SignerEntity, signer.id).signature_mode == expected.value

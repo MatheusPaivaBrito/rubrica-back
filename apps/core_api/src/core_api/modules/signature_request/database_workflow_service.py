@@ -719,6 +719,8 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("Signature mode is frozen after opening", 409)
             signer = self._signer(db, signer_id, request.id, lock=True)
             document = self._document(db, str(request.document_id))
+            if mode == SignatureMode.EVIDENCE and signer.signature_mode != mode.value:
+                tenant_service.require_role(db, document.tenant_id, actor_id, {"admin"})
             if not billing_service.signature_mode_enabled(
                 db, document.tenant_id, mode.value
             ):
@@ -871,18 +873,17 @@ class DatabaseSignatureWorkflowService:
                     base_stamp = prior_customizations.get(str(signer_id)) or defaults or StampCustomization()
                     if any(getattr(base_stamp, field) != getattr(signer_stamp, field) for field in protected):
                         raise WorkflowError("Only an administrator can change the stamp logo or colors", 403)
-            signer_ids = set(db.scalars(select(SignerEntity.id).where(
+            signers = db.scalars(select(SignerEntity).where(
                 SignerEntity.signature_request_id == request.id
-            )).all())
+            )).all()
+            signer_ids = {signer.id for signer in signers}
             if set(payload.signer_signature_modes) - signer_ids:
                 raise WorkflowError("Every signature mode must belong to a request signer", 422)
             if set(payload.signer_customizations) - signer_ids:
                 raise WorkflowError("Every stamp customization must belong to a request signer", 422)
             requested_modes = {
-                signer_id: payload.signer_signature_modes.get(
-                    signer_id, SignatureMode.EVIDENCE.value
-                )
-                for signer_id in signer_ids
+                signer.id: payload.signer_signature_modes.get(signer.id, signer.signature_mode)
+                for signer in signers
             }
             unavailable_modes = sorted(
                 {
@@ -922,7 +923,7 @@ class DatabaseSignatureWorkflowService:
                 "default": customization.model_dump(mode="json") if customization else None,
                 "by_signer": {str(key): value.model_dump(mode="json") for key, value in by_signer.items()},
             } if customization or by_signer else None
-            for signer in db.scalars(select(SignerEntity).where(SignerEntity.signature_request_id == request.id)).all():
+            for signer in signers:
                 signer.signature_mode = requested_modes[signer.id]
             self._audit(db, request.id, actor_id, "signature_request.stamp_configuration_saved", "signature_request", request.id, {"position_count": len(positions), "customized": payload.customization is not None})
             return StampConfiguration(
