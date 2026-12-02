@@ -131,8 +131,8 @@ class SignerCreate(BaseModel):
             ParticipantRole.COMPANY_REPRESENTATIVE,
             ParticipantRole.CORPORATE_SEAL,
         }
-        if self.allow_workspace_choice and represents_company:
-            raise ValueError("A fixed representative invitation cannot allow workspace choice")
+        if self.allow_workspace_choice and represents_company and self.representative_member_id is None:
+            raise ValueError("A flexible company invitation requires a workspace member")
         if self.representative_member_id is not None and self.participant_role != ParticipantRole.COMPANY_REPRESENTATIVE:
             raise ValueError("representative_member_id requires company representation")
         if represents_company != (self.represented_tenant_id is not None):

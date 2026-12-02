@@ -4016,12 +4016,12 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
     case = representative_draft
     lookup = case.workflow.stamp_capabilities
     assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
-        "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
+        "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
     }
     with SessionLocal.begin() as db:
         _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
     assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
-        "placement": True, "branding": True, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
+        "placement": True, "branding": True, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
     }
     with SessionLocal.begin() as db:
         _qa_membership(db, case.tenant_id, case.member).stamp_access = "default"
@@ -4058,9 +4058,9 @@ def test_restricted_member_cannot_be_added_as_a_personal_signer(representative_d
         with pytest.raises(WorkflowError) as denied:
             case.add_signer(case.request.id, SignerCreate(name="Different Name", email=case.member.upper()), actor)
         assert denied.value.status_code == 403
-    with pytest.raises(WorkflowError) as denied:
-        case.as_user(case.member, case.workflow.add_self_signer, case.request.id, case.member, "pt-BR")
-    assert denied.value.status_code == 403
+    own = case.as_user(case.member, case.workflow.add_self_signer, case.request.id, case.member, "pt-BR")
+    assert own.allow_workspace_choice
+    assert own.participant_role == "personal_signer"
 
     external = case.add_signer(
         case.request.id, SignerCreate(name="Cliente", email="customer@example.test"), case.member,
@@ -4068,12 +4068,32 @@ def test_restricted_member_cannot_be_added_as_a_personal_signer(representative_d
     assert external.participant_role == "external_signer"
 
 
+
+@pytest.mark.parametrize("company_only", [False, True])
+def test_member_invitation_offers_only_the_issuing_company(representative_draft, monkeypatch, company_only):
+    case = representative_draft
+    monkeypatch.setattr(
+        "core_api.modules.signature_request.database_workflow_service.send_signature_invitation", lambda **_kwargs: None,
+    )
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).sign_company_only = company_only
+    payload = _representative_payload(case, case.member_id).model_copy(update={"allow_workspace_choice": True})
+    signer = case.add_signer(case.request.id, payload, case.owner)
+    assert signer.allow_workspace_choice and signer.represented_tenant_id is None
+    case.as_user(case.owner, case.workflow.open_request, case.request.id, case.owner)
+    link = case.as_user(case.owner, case.workflow.create_signing_link, case.request.id, case.owner)
+    token = urlsplit(link.signing_url).path.rsplit("/", 1)[1]
+    context = case.as_user(case.member, case.workflow.signing_context, token, case.member)
+    assert context.can_sign_personally is not company_only
+    assert {item["tenant_id"] for item in context.representation_options} == {str(case.tenant_id)}
+
+
 def test_self_signer_uses_registered_identity_and_prevents_duplicates(representative_draft):
     case = representative_draft
     assert case.as_user(case.owner, case.workflow.stamp_capabilities, case.request.id, case.owner).self_personal_signer
     signer = case.as_user(case.owner, case.workflow.add_self_signer, case.request.id, case.owner, "pt-BR")
     assert (signer.name, signer.email, signer.participant_role) == (
-        "Registered Representative", case.owner, "external_signer",
+        "Registered Representative", case.owner, "personal_signer",
     )
     with pytest.raises(WorkflowError) as denied:
         case.as_user(case.owner, case.workflow.add_self_signer, case.request.id, case.owner, "pt-BR")
@@ -4232,6 +4252,7 @@ def test_first_personal_draft_offers_self_signer_without_history(storage_workspa
     assert not options.branding
     signer = _as_signer_workspace_user(case, case.owner, case.workflow.add_self_signer, request.id, case.owner, "pt-BR")
     assert signer.name == "Titular" and signer.email == case.owner
+    assert not signer.allow_workspace_choice
 
 
 def test_workspace_drawing_requirement_cannot_be_disabled_in_a_draft(representative_draft):
