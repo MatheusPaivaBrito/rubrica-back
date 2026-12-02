@@ -4568,3 +4568,34 @@ def test_only_workspace_admin_can_switch_a_paid_signer_to_evidence(representativ
     with SessionLocal() as db:
         expected = SignatureMode.EVIDENCE if admin else SignatureMode.SERPRO_TIMESTAMP
         assert db.get(SignerEntity, signer.id).signature_mode == expected.value
+
+
+@pytest.mark.parametrize(("country", "plan", "status", "document", "expected"), [
+    ("BR", "rubrica_team", "active", "BR_CPF", "serpro_timestamp"),
+    ("BR", "rubrica_team", "active", "BR_CNPJ", "serpro_timestamp"),
+    ("BR", "rubrica_team", "active", "PASSPORT", "evidence"),
+    ("BR", "rubrica_team", "pending", None, "evidence"),
+    ("JP", "rubrica_team", "active", "BR_CPF", "evidence"),
+    ("BR", None, "active", "BR_CPF", "evidence"),
+])
+def test_new_signer_defaults_to_timestamp_only_with_brazilian_identity_and_entitlement(
+    representative_draft, monkeypatch, country, plan, status, document, expected,
+):
+    case = representative_draft
+    from core_api.modules.signature_request import database_workflow_service as module
+
+    monkeypatch.setattr(module, "identity_summary", lambda _email: identity_client.IdentitySummary(
+        account_status=status, issuing_country="BR", identifier_type=document,
+    ))
+    with SessionLocal.begin() as db:
+        db.get(TenantEntity, case.tenant_id).country_code = country
+        if plan is None:
+            account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+            account.current_product_code, account.status = None, "not_configured"
+            for member in db.scalars(select(TenantMemberEntity).filter_by(tenant_id=case.tenant_id)):
+                if member.auth_user_id != case.owner:
+                    member.status = "suspended"
+    signer = case.add_signer(case.request.id, SignerCreate(name="QA", email="qa-default-mode@example.test"), case.owner)
+    assert signer.signature_mode.value == expected
+    with SessionLocal() as db:
+        assert db.get(SignerEntity, signer.id).signature_mode == expected

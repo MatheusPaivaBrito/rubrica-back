@@ -614,6 +614,7 @@ class DatabaseSignatureWorkflowService:
                     "authorization_status": "active_membership",
                     "authorized_at": DateTimeService.utc_now().isoformat(),
                 }
+            mode = self._default_signer_mode(db, tenant, email)
             item = SignerEntity(
                 signature_request_id=request.id,
                 auth_user_id=email,
@@ -622,6 +623,7 @@ class DatabaseSignatureWorkflowService:
                 preferred_locale=payload.preferred_locale,
                 signing_token_hash=sha256(token.encode()).hexdigest(),
                 token_expires_at=DateTimeService.utc_now() + timedelta(seconds=payload.token_ttl_seconds),
+                signature_mode=mode.value,
                 status=SignerStatus.PENDING.value,
                 participant_role=payload.participant_role.value,
                 represented_tenant_id=payload.represented_tenant_id,
@@ -634,6 +636,26 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("This authenticated user is already a signer", 409) from exc
             self._audit(db, request.id, actor_id, "signer.link_created", "signer", item.id, {"token_expires_at": item.token_expires_at.isoformat()})
             return self._signer_read(item)
+
+    @staticmethod
+    def _default_signer_mode(db, tenant: TenantEntity, email: str) -> SignatureMode:
+        if tenant.country_code != "BR" or not billing_service.signature_mode_enabled(
+            db, tenant.id, SignatureMode.SERPRO_TIMESTAMP.value,
+        ):
+            return SignatureMode.EVIDENCE
+
+        from core_api.modules.signature_request.serpro_timestamp_service import timestamp_enabled, timestamp_required
+
+        if timestamp_required() and not timestamp_enabled():
+            return SignatureMode.EVIDENCE
+        identity = identity_summary(email)
+        if (
+            identity.account_status == "active"
+            and identity.issuing_country == "BR"
+            and identity.identifier_type in {"BR_CPF", "BR_CNPJ"}
+        ):
+            return SignatureMode.SERPRO_TIMESTAMP
+        return SignatureMode.EVIDENCE
 
     def create_signing_link(self, request_id: str, actor_id: str) -> SigningLinkRead:
         with SessionLocal.begin() as db:
