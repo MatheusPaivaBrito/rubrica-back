@@ -18,6 +18,7 @@ from core_api.infrastructure.workspace_scope import dashboard_workspace
 from core_api.infrastructure.auth_context import active_auth_context
 from core_api.infrastructure.database.connection import SessionLocal
 from core_api.infrastructure.settings import settings
+from core_api.modules.billing.plan_catalog import CUSTOM_STAMP_BASIC
 from core_api.modules.billing.billing_service import billing_service
 from core_api.modules.document.document_entity import DocumentEntity, DocumentVersionEntity
 from core_api.modules.document.document_schema import DocumentCreate, DocumentRead, DocumentStatus, DocumentVersionRead
@@ -827,7 +828,10 @@ class DatabaseSignatureWorkflowService:
     @staticmethod
     def _stamp_permissions(db, tenant: TenantEntity, member: TenantMemberEntity) -> tuple[bool, bool]:
         if tenant.kind == "personal" and member.role == "admin":
-            return True, True
+            return (
+                billing_service.custom_stamp_placement_enabled(db, tenant.id),
+                billing_service.entitlement_enabled(db, tenant.id, CUSTOM_STAMP_BASIC),
+            )
         level = "configure" if member.role == "admin" else member.stamp_access
         return (
             level in {"placement", "configure"} and billing_service.custom_stamp_placement_enabled(db, tenant.id),

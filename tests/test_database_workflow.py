@@ -4248,7 +4248,10 @@ def test_first_personal_draft_offers_self_signer_without_history(storage_workspa
         case, case.owner, case.workflow.stamp_capabilities, request.id, case.owner,
     )
     assert options.self_personal_signer
-    assert options.placement and options.branding and options.manage_branding
+    can_customize = product != "free"
+    assert options.placement is can_customize
+    assert options.branding is can_customize
+    assert options.manage_branding is can_customize
     assert not options.edit_request_logo
     expected_modes = [SignatureMode.EVIDENCE]
     if product != "free":
@@ -4263,19 +4266,25 @@ def test_first_personal_draft_offers_self_signer_without_history(storage_workspa
 
     customization = StampCustomization(primary_color="#663399", require_drawn_signature=True)
     position = StampPosition(signer_id=signer.id, page=1, x=0.3, y=0.5, width=0.2, height=0.1, display_variant="drawn")
-    updated = _as_signer_workspace_user(
-        case, case.owner, case.workflow.save_stamp_configuration, request.id, case.owner,
-        StampConfiguration(placements=[position], signer_customizations={signer.id: customization}),
-    )
-    assert updated.placements == [position]
-    assert updated.signer_customizations[signer.id] == customization
-    if product == "free":
+    def save():
+        return _as_signer_workspace_user(
+            case, case.owner, case.workflow.save_stamp_configuration, request.id, case.owner,
+            StampConfiguration(placements=[position], signer_customizations={signer.id: customization}),
+        )
+
+    if not can_customize:
+        with pytest.raises(WorkflowError) as denied:
+            save()
+        assert denied.value.status_code == 403
         with pytest.raises(WorkflowError, match="plan does not include"):
             _as_signer_workspace_user(
                 case, case.owner, case.workflow.update_signer_signature_mode,
                 request.id, signer.id, case.owner, SignatureMode.SERPRO_TIMESTAMP,
             )
     else:
+        updated = save()
+        assert updated.placements == [position]
+        assert updated.signer_customizations[signer.id] == customization
         assert _as_signer_workspace_user(
             case, case.owner, case.workflow.update_signer_signature_mode,
             request.id, signer.id, case.owner, SignatureMode.SERPRO_TIMESTAMP,
