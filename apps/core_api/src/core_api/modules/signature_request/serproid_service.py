@@ -61,6 +61,11 @@ def start_authorization(token: str, subject: str, command: SignCommand, ip: str,
         raise WorkflowError("This request does not use Serpro ID", 409)
     if context.request.status != RequestStatus.OPEN or context.signer.status not in {SignerStatus.PENDING, SignerStatus.VIEWED}:
         raise WorkflowError("Signature request is not open", 409)
+    chosen_company = command.represented_tenant_id
+    if chosen_company is not None and chosen_company != context.signer.represented_tenant_id and not any(
+        company["tenant_id"] == str(chosen_company) for company in context.representation_options
+    ):
+        raise WorkflowError("Company representation authorization is no longer active", 403, code="representation_unavailable")
     state = token_urlsafe(32)
     verifier = token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(sha256(verifier.encode()).digest()).rstrip(b"=").decode()
@@ -145,13 +150,15 @@ def finish_authorization(state: str, code: str | None, error: str | None, subjec
         def sign_pdf(unsigned_pdf: bytes) -> bytes:
             return asyncio.run(_sign_pdf_with_serpro(unsigned_pdf, client, access_token, certificate.public_bytes(Encoding.DER)))
 
+        command = SignCommand.model_validate(attempt["command"])
         database_workflow_service.sign(
-            attempt["token"], subject, True, SignCommand.model_validate(attempt["command"]).stamp,
+            attempt["token"], subject, True, command.stamp,
             consent_version=attempt["command"]["consent_version"],
-            client=SignCommand.model_validate(attempt["command"]).client,
-            geolocation=SignCommand.model_validate(attempt["command"]).geolocation,
+            client=command.client,
+            geolocation=command.geolocation,
             ip_address=attempt["ip"], user_agent=attempt["agent"],
             certificate_signer=sign_pdf, certificate_info=info,
+            **({"represented_tenant_id": command.represented_tenant_id} if command.represented_tenant_id else {}),
         )
     return attempt["token"]
 

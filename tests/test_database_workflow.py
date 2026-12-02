@@ -4652,3 +4652,117 @@ def test_request_logo_delegation_is_checked_when_saving(configured_stamp_draft, 
     stored = case.as_user(case.member, case.workflow.stamp_configuration, case.request.id, case.member)
     assert stored.customization == inherited
     assert stored.signer_customizations.get(draft.first.id) == (None if expected else candidate)
+
+
+@pytest.fixture
+def signing_representation(extended_signing_round):
+    from base64 import b64encode
+
+    from PIL import Image
+
+    from core_api.modules.signature_request.workflow_schema import StampCustomization
+    from toolbox.seeds.staging_workspace_scenarios import _fixture_cnpj
+
+    def logo(color):
+        buffer = BytesIO()
+        Image.new("RGBA", (2, 2), color).save(buffer, format="PNG")
+        return "data:image/png;base64," + b64encode(buffer.getvalue()).decode()
+
+    round_ = extended_signing_round
+    issuer_stamp = StampCustomization(show_logo=True, logo_png_data_url=logo("blue"))
+    company_stamp = StampCustomization(show_logo=True, logo_png_data_url=logo("red"))
+    round_.company_logo = company_stamp.logo_png_data_url
+    with SessionLocal.begin() as db:
+        request = db.get(SignatureRequestEntity, round_.request.id)
+        request.stamp_customization_snapshot = issuer_stamp.model_dump(mode="json")
+        companies = []
+        for name, role in (("North Company", "member"), ("South Company", "admin"), ("Audit Company", "auditor")):
+            tenant_id = uuid4()
+            encrypted, lookup, masked = protect_cnpj(_fixture_cnpj(tenant_id.int % 1_000_000))
+            tenant = TenantEntity(
+                id=tenant_id, name=name, slug=f"qa-{tenant_id}", kind="business", status="active",
+                legal_name=name, registration_country="BR", registration_type="BR_CNPJ",
+                registration_value_encrypted=encrypted, registration_lookup_hmac=lookup, registration_masked=masked,
+            )
+            tenant.stamp_customization = company_stamp.model_dump(mode="json")
+            db.add(tenant)
+            db.flush()
+            companies.append(tenant.id)
+            db.add(BillingAccountEntity(tenant_id=tenant.id, status="active", current_product_code="rubrica_team"))
+            db.add(TenantMemberEntity(tenant_id=tenant.id, auth_user_id=round_.first, role=role, status="active"))
+    return round_, companies
+
+
+def test_external_signer_can_represent_only_an_authorized_company_after_issuer_opt_in(signing_representation):
+    round_, (north, south, audit) = signing_representation
+    workflow = round_.case.workflow
+    assert not workflow.signing_context(round_.token, round_.first).representation_options
+    with pytest.raises(WorkflowError) as fixed:
+        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=north)
+    assert fixed.value.status_code == 403
+    workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
+    context = workflow.signing_context(round_.token, round_.first)
+    assert {str(option["tenant_id"]) for option in context.representation_options} == {str(north), str(south)}
+    assert context.can_sign_personally
+    with pytest.raises(WorkflowError) as ineligible:
+        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=audit)
+    assert ineligible.value.status_code == 403
+    assert _extended_signature_rows(round_) == ([], [], 0)
+    result = workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=south)
+    assert result.represented_tenant_id == south
+    _, signatures, used = _extended_signature_rows(round_)
+    assert len(signatures) == used == 1
+    assert signatures[0].evidence_json["represented_tenant_id"] == str(south)
+    assert signatures[0].evidence_json["stamp_customization"]["logo_png_data_url"] == round_.company_logo
+    with SessionLocal() as db:
+        assert db.scalar(select(BillingAccountEntity.signatures_used).filter_by(tenant_id=south)) == 0
+
+
+def test_external_signer_cannot_confirm_stale_representation_and_can_sign_personally(signing_representation):
+    round_, (north, _, _) = signing_representation
+    workflow = round_.case.workflow
+    workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
+    assert workflow.signing_context(round_.token, round_.first).representation_options
+    with SessionLocal.begin() as db:
+        _qa_membership(db, north, round_.first).status = "offboarded"
+    with pytest.raises(WorkflowError) as revoked:
+        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=north)
+    assert revoked.value.code == "representation_unavailable"
+    assert _extended_signature_rows(round_) == ([], [], 0)
+    result = workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert result.represented_tenant_id is None
+    _, signatures, used = _extended_signature_rows(round_)
+    assert len(signatures) == used == 1
+    assert signatures[0].evidence_json["stamp_identity_bound"] is True
+    assert not signatures[0].evidence_json.get("represented_tenant_id")
+    assert signatures[0].evidence_json["stamp_customization"]["logo_png_data_url"] is None
+
+
+def test_external_representation_revoked_during_pdf_write_can_retry_personally(signing_representation, monkeypatch):
+    round_, (north, _, _) = signing_representation
+    workflow = round_.case.workflow
+    storage = round_.case.storage
+    workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
+    put = storage.put
+
+    def write_and_revoke(*args, **kwargs):
+        receipt = put(*args, **kwargs)
+        with SessionLocal.begin() as db:
+            _qa_membership(db, north, round_.first).status = "offboarded"
+        return receipt
+
+    with monkeypatch.context() as changes:
+        changes.setattr(storage, "put", write_and_revoke)
+        with pytest.raises(WorkflowError) as revoked:
+            workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=north)
+    assert revoked.value.code == "representation_unavailable"
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert signatures == [] and used == 0
+    assert len(operations) == 1
+    old_operation = operations[0].id
+
+    workflow.sign(round_.token, round_.first, True, round_.stamp)
+    operations, signatures, used = _extended_signature_rows(round_)
+    assert len(operations) == len(signatures) == used == 1
+    assert operations[0].id != old_operation
+    assert signatures[0].evidence_json["represented_tenant_id"] is None

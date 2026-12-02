@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, JSON, text, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core_api.infrastructure.database.connection import BaseEntity
@@ -62,6 +62,7 @@ class SignerEntity(BaseEntity):
     signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     participant_role: Mapped[str] = mapped_column(String(32), nullable=False, default="external_signer", server_default="external_signer", index=True)
     represented_tenant_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), index=True)
+    allow_workspace_choice: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     representation_snapshot: Mapped[dict[str, object] | None] = mapped_column(JSON)
     signature_mode: Mapped[str] = mapped_column(String(30), nullable=False, default="evidence", server_default="evidence")
 

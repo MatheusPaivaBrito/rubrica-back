@@ -626,21 +626,21 @@ def test_company_only_signing_scopes_immediate_policy_to_issuing_workspace(team_
     signer = SimpleNamespace(
         link_revoked_at=None, participant_role="external_signer", represented_tenant_id=None,
     )
-    check = DatabaseSignatureWorkflowService._require_workspace_signing_permission
+    check = DatabaseSignatureWorkflowService._resolve_representation
     with factory() as db:
-        check(db, request, signer, member)
+        check(db, request, signer, member, None)
     module.tenant_service.update_document_scope(tenant_id, ids[1], None, admin, sign_company_only=True)
     with factory() as db:
         with pytest.raises(WorkflowError, match="can only sign as a representative"):
-            check(db, request, signer, member)
+            check(db, request, signer, member, None)
         signer.participant_role = "company_representative"
         signer.represented_tenant_id = tenant_id
-        check(db, request, signer, member)
+        check(db, request, signer, member, None)
         db.get(TenantEntity, tenant_id).kind = "personal"
         db.flush()
         signer.participant_role = "external_signer"
         signer.represented_tenant_id = None
-        check(db, request, signer, member)
+        check(db, request, signer, member, None)
 
 
 def test_workspace_admin_can_transfer_management_to_an_active_member(team_db):

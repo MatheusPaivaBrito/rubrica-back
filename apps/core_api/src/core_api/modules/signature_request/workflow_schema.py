@@ -123,6 +123,7 @@ class SignerCreate(BaseModel):
     participant_role: ParticipantRole = ParticipantRole.EXTERNAL_SIGNER
     represented_tenant_id: UUID | None = None
     representative_member_id: UUID | None = None
+    allow_workspace_choice: bool = False
 
     @model_validator(mode="after")
     def validate_representation(self) -> "SignerCreate":
@@ -130,11 +131,17 @@ class SignerCreate(BaseModel):
             ParticipantRole.COMPANY_REPRESENTATIVE,
             ParticipantRole.CORPORATE_SEAL,
         }
+        if self.allow_workspace_choice and represents_company:
+            raise ValueError("A fixed representative invitation cannot allow workspace choice")
         if self.representative_member_id is not None and self.participant_role != ParticipantRole.COMPANY_REPRESENTATIVE:
             raise ValueError("representative_member_id requires company representation")
         if represents_company != (self.represented_tenant_id is not None):
             raise ValueError("represented_tenant_id is required only for company representation")
         return self
+
+
+class SignerWorkspaceChoiceUpdate(BaseModel):
+    allow_workspace_choice: bool
 
 
 class SelfSignerCreate(BaseModel):
@@ -159,6 +166,7 @@ class SignerRead(BaseModel):
     participant_role: ParticipantRole = ParticipantRole.EXTERNAL_SIGNER
     represented_tenant_id: UUID | None = None
     representation_snapshot: dict[str, object] | None = None
+    allow_workspace_choice: bool = False
     signature_mode: SignatureMode = SignatureMode.EVIDENCE
 
 
@@ -268,6 +276,8 @@ class GeolocationEvidence(BaseModel):
 
 
 class SigningRead(BaseModel):
+    representation_options: list[dict[str, object]] = Field(default_factory=list)
+    can_sign_personally: bool = True
     request: SignatureRequestRead
     signer: SignerRead
     document_title: str
@@ -281,6 +291,7 @@ class SigningRead(BaseModel):
 
 
 class SignCommand(BaseModel):
+    represented_tenant_id: UUID | None = None
     identifier_id: UUID | None = None
     consent: bool
     consent_version: str = Field(pattern=r"^rubrica-evidence-v(?:1|2)$")

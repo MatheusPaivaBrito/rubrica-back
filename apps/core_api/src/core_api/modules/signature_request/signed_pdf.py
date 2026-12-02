@@ -66,7 +66,7 @@ def generate_signed_pdf(
 def _stamp_overlay(width: float, height: float, item: dict[str, Any]) -> BytesIO:
     stamp = item["stamp"]
     representation = item.get("representation_snapshot")
-    organization = representation if isinstance(representation, dict) else item.get("issuer_snapshot")
+    organization = representation if isinstance(representation, dict) else (None if item.get("stamp_identity_bound") else item.get("issuer_snapshot"))
     has_organization = isinstance(organization, dict)
     box_width = min(320.0, width * float(stamp.get("width", 0.4)))
     box_height = max(54.0, height * float(stamp.get("height", 0.12)))

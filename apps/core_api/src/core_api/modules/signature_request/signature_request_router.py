@@ -23,6 +23,7 @@ from core_api.modules.signature_request.workflow_schema import (
     SignerRead,
     SignerRepresentativeRead,
     SignerSignatureModeUpdate,
+    SignerWorkspaceChoiceUpdate,
     SigningRead,
     StampCapabilitiesRead,
     StampConfiguration,
@@ -118,6 +119,16 @@ def _signer_with_identity(signer: SignerRead) -> SignerRead:
 async def invite_signer_account(request_id: UUID, signer_id: UUID, context: AuthContext = Depends(require_permission("signature_requests:write"))) -> Response:
     workflow_service.invite_signer_account(str(request_id), str(signer_id), context.subject)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put("/signature-requests/{request_id}/signers/{signer_id}/workspace-choice", response_model=SignerRead)
+def update_signer_workspace_choice(
+    request_id: UUID, signer_id: UUID, payload: SignerWorkspaceChoiceUpdate,
+    context: AuthContext = Depends(require_permission("signature_requests:write")),
+) -> SignerRead:
+    return workflow_service.update_signer_workspace_choice(
+        request_id, signer_id, context.subject, payload.allow_workspace_choice,
+    )
 
 
 @router.put("/signature-requests/{request_id}/signers/{signer_id}/signature-mode", response_model=SignerRead, tags=["signature requests - command"])
@@ -302,6 +313,7 @@ async def sign_document(token: str, payload: SignCommand, request: Request, cont
         user_agent=request.headers.get("user-agent", "unknown"),
         drawn_signature_png_data_url=payload.drawn_signature_png_data_url,
         **({"identifier_id": payload.identifier_id} if payload.identifier_id else {}),
+        **({"represented_tenant_id": payload.represented_tenant_id} if payload.represented_tenant_id else {}),
     )
 
 
