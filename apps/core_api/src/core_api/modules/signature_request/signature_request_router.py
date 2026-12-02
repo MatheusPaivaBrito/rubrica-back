@@ -220,7 +220,7 @@ async def signature_evidence(request_id: UUID, context: AuthContext = Depends(ad
 
 @router.get("/signature-requests/{request_id}/signed-document", tags=["signature requests - query"])
 async def signed_document(request_id: UUID, context: AuthContext = Depends(administrator_context)) -> Response:
-    filename, digest, content = workflow_service.signed_document_stream(request_id, context.subject)
+    filename, digest, content = await run_in_threadpool(workflow_service.signed_document_stream, request_id, context.subject)
     return PDFStreamingResponse(content, media_type="application/pdf", headers={"Content-Disposition": pdf_content_disposition(filename), "X-Signed-Document-SHA256": digest, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no"})
 
 
@@ -268,19 +268,19 @@ async def signing_context(token: str, context: AuthContext = Depends(authenticat
 
 @router.get("/signing/links/{token}/document", tags=["signing - query"])
 async def signing_document(token: str, context: AuthContext = Depends(authenticated_context)) -> Response:
-    metadata, content = workflow_service.signing_document_stream(token, context.subject, administrator=_is_administrator(context))
+    metadata, content = await run_in_threadpool(workflow_service.signing_document_stream, token, context.subject, administrator=_is_administrator(context))
     return PDFStreamingResponse(content, media_type="application/pdf", headers={"Content-Disposition": pdf_content_disposition(metadata.original_filename), "X-Content-Type-Options": "nosniff", "X-Document-SHA256": metadata.sha256, "Cache-Control": "private, no-store", "X-Accel-Buffering": "no"})
 
 
 @router.get("/signing/links/{token}/download", tags=["signing - query"])
 async def download_signing_document(token: str, context: AuthContext = Depends(authenticated_context)) -> Response:
-    metadata, content = workflow_service.signing_document_stream(token, context.subject, administrator=_is_administrator(context))
+    metadata, content = await run_in_threadpool(workflow_service.signing_document_stream, token, context.subject, administrator=_is_administrator(context))
     return PDFStreamingResponse(content, media_type="application/pdf", headers={"Content-Disposition": pdf_content_disposition(metadata.original_filename, attachment=True), "X-Content-Type-Options": "nosniff", "X-Document-SHA256": metadata.sha256, "Cache-Control": "private, no-store", "X-Accel-Buffering": "no"})
 
 
 @router.get("/signing/links/{token}/signed-document", tags=["signing - query"])
 async def signing_signed_document(token: str, context: AuthContext = Depends(authenticated_context)) -> Response:
-    filename, digest, content = workflow_service.signing_signed_document_stream(token, context.subject, administrator=_is_administrator(context))
+    filename, digest, content = await run_in_threadpool(workflow_service.signing_signed_document_stream, token, context.subject, administrator=_is_administrator(context))
     return PDFStreamingResponse(content, media_type="application/pdf", headers={"Content-Disposition": pdf_content_disposition(filename), "X-Signed-Document-SHA256": digest, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no"})
 
 
