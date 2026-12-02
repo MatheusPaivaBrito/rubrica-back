@@ -1013,3 +1013,47 @@ def test_member_activation_requires_account_country_and_preserves_document_count
         identifier = db.scalar(select(UserIdentifierEntity).filter_by(user_id=user.id))
         assert (user.name, user.country_code, user.email_verified) == ("Invited member", "JP", True)
         assert identifier.issuing_country == "BR"
+
+
+def test_resending_member_invitation_preserves_country_requirement(qa, monkeypatch):
+    from auth_api.modules.users.user_identifier_service import add_identifier
+
+    sent = []
+    monkeypatch.setattr(accounts.account_service, "_send_verification", lambda *args, **kwargs: sent.append((args, kwargs)))
+    with SessionLocal.begin() as db:
+        user = db.get(UserEntity, qa.users[0].id)
+        user.name = "Invited member"
+        user.is_active = user.email_verified = False
+        add_identifier(db, user_id=user.id, issuing_country="BR", identifier_type="PASSPORT", value=uuid4().hex)
+        previous = accounts.account_service._issue_token(db, user, "verify_member_email", 120)
+    assert qa.http.post("/auth/verify-email/request", json={"email": qa.users[0].email}).status_code == 200
+    assert len(sent) == 1
+    args, options = sent[0]
+    assert options["country_required"] is True
+    path = "/auth/verify-email"
+    assert qa.http.post(path, json={"token": previous, "new_password": NEW_PASSWORD, "country_code": "JP"}).status_code == 422
+    payload = {"token": args[1], "new_password": NEW_PASSWORD}
+    assert qa.http.post(path, json=payload).status_code == 409
+    assert qa.http.post(path, json={**payload, "country_code": "JP"}).status_code == 200
+
+
+def test_unverified_account_cannot_complete_personal_profile_using_existing_session(qa):
+    authenticated = login(qa)
+    assert authenticated.status_code == 200
+    headers = bearer(authenticated.json()["access_token"])
+    with SessionLocal.begin() as db:
+        db.get(UserEntity, qa.users[0].id).email_verified = False
+    path = "/users/me/personal-profile"
+    assert qa.http.get(path, headers=headers).status_code in {401, 403}
+    assert qa.http.patch(path, headers=headers, json={"name": "QA", "country_code": "JP"}).status_code in {401, 403}
+    with SessionLocal() as db:
+        assert db.get(UserEntity, qa.users[0].id).country_code is None
+
+
+def test_invalid_profile_does_not_persist_a_valid_partial_change(qa):
+    authenticated = login(qa)
+    assert authenticated.status_code == 200
+    headers = bearer(authenticated.json()["access_token"])
+    path = "/users/me/personal-profile"
+    assert qa.http.patch(path, headers=headers, json={"name": "QA Member", "country_code": "Japan"}).status_code == 422
+    assert qa.http.get(path, headers=headers).json() == {"name": None, "country_code": None}

@@ -77,9 +77,9 @@ class PublicRegistration(BaseModel):
 
     @model_validator(mode="after")
     def validate_identity_fields(self) -> "PublicRegistration":
+        validate_identifier(self.identity_document_type, self.identity_document_value)
         if self.identity_document_type == "BR_CNPJ":
             raise ValueError("A personal document is required to register an account")
-        validate_identifier(self.identity_document_type, self.identity_document_value)
         return self
 
 

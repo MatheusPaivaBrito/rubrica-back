@@ -1,3 +1,4 @@
+import httpx
 import os
 from contextlib import ExitStack
 from datetime import timedelta
@@ -946,4 +947,16 @@ def test_incomplete_account_profile_cannot_create_personal_workspace(team_db, mo
             TenantCreate(name="Untrusted name", country_code="BR"), subject, None,
         )
     assert denied.value.code == "personal_profile_required"
+    assert module.tenant_service.list_for(subject) == []
+
+
+def test_identity_provider_failure_creates_no_personal_workspace(team_db, monkeypatch):
+    def unavailable(*_args, **_options):
+        raise httpx.ConnectError("synthetic Auth outage")
+
+    monkeypatch.setattr(identity_client, "identity_summary", unavailable)
+    subject = "legacy-member@example.local"
+    with pytest.raises(WorkflowError) as denied:
+        module.tenant_service.create_personal_after_suspension(TenantCreate(name="Legacy"), subject, None)
+    assert denied.value.status_code == 503
     assert module.tenant_service.list_for(subject) == []
