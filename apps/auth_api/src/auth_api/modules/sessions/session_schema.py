@@ -46,6 +46,12 @@ class LogoutResponse(BaseModel):
     logged_out: bool = True
 
 
+class AccountProfileDisplay(BaseModel):
+    name: str | None = None
+    document_type: str | None = None
+    document_masked: str | None = None
+
+
 class UiContextResponse(BaseModel):
     version: int = 2
     subject: str
@@ -58,3 +64,4 @@ class UiContextResponse(BaseModel):
     roles: list[str] = Field(default_factory=lambda: ["project_user"])
     permission_keys: list[str]
     capability_hash: str
+    account_profile: AccountProfileDisplay | None = None

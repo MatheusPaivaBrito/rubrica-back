@@ -1057,3 +1057,33 @@ def test_invalid_profile_does_not_persist_a_valid_partial_change(qa):
     path = "/users/me/personal-profile"
     assert qa.http.patch(path, headers=headers, json={"name": "QA Member", "country_code": "Japan"}).status_code == 422
     assert qa.http.get(path, headers=headers).json() == {"name": None, "country_code": None}
+
+
+def test_ui_context_includes_only_own_masked_personal_document_when_requested(qa):
+    from auth_api.modules.users.user_identifier_service import add_identifier
+
+    with SessionLocal.begin() as db:
+        user = db.get(UserEntity, qa.users[0].id)
+        user.name = "Account holder"
+        document = add_identifier(db, user_id=user.id, issuing_country="BR", identifier_type="PASSPORT", value=uuid4().hex)
+        company = add_identifier(db, user_id=user.id, issuing_country="BR", identifier_type="BR_CNPJ", value="11.222.333/0001-81")
+        db.flush()
+        user.preferred_identifier_id = company.id
+        expected = document.masked_display
+    path = "/access-control/context"
+    authenticated = login(qa)
+    assert authenticated.status_code == 200
+    headers = bearer(authenticated.json()["access_token"])
+    assert qa.http.get(path, headers=headers).json()["account_profile"] is None
+    assert qa.http.get(path + "?include_account=true", headers=headers).json()["account_profile"] == {
+        "name": "Account holder",
+        "document_type": "PASSPORT",
+        "document_masked": expected,
+    }
+    second = login(qa, email=qa.users[1].email)
+    other_headers = bearer(second.json()["access_token"])
+    assert qa.http.get(path + "?include_account=true", headers=other_headers).json()["account_profile"] == {
+        "name": None,
+        "document_type": None,
+        "document_masked": None,
+    }

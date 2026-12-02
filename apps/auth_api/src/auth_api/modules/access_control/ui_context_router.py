@@ -10,14 +10,14 @@ router = APIRouter(prefix="/access-control", tags=["access-control - query"])
 
 
 @router.get("/ui-context", response_model=UiContextResponse)
-async def get_ui_context(request: Request, credentials: HTTPAuthorizationCredentials | None = Security(bearer_auth)) -> UiContextResponse:
-    context = session_service.ui_context(access_token(request, credentials))
+async def get_ui_context(request: Request, credentials: HTTPAuthorizationCredentials | None = Security(bearer_auth), include_account: bool = False) -> UiContextResponse:
+    context = session_service.ui_context(access_token(request, credentials), include_account=include_account)
     if context is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
     return context
 
 
 @router.get("/context", response_model=UiContextResponse)
-async def get_service_context(request: Request, credentials: HTTPAuthorizationCredentials | None = Security(bearer_auth)) -> UiContextResponse:
+async def get_service_context(request: Request, credentials: HTTPAuthorizationCredentials | None = Security(bearer_auth), include_account: bool = False) -> UiContextResponse:
     """Stable Auth/Core contract for protected Core API operations."""
-    return await get_ui_context(request, credentials)
+    return await get_ui_context(request, credentials, include_account)

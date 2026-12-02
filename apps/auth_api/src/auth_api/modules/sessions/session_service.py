@@ -11,6 +11,7 @@ from sqlalchemy import select
 from auth_api.infrastructure.database.connection import SessionLocal
 from auth_api.infrastructure.settings import settings
 from auth_api.modules.sessions.session_schema import (
+    AccountProfileDisplay,
     LoginRequest,
     LoginResponse,
     MfaChallengeResponse,
@@ -21,6 +22,7 @@ from auth_api.modules.access_control.access_control_service import access_contro
 from auth_api.modules.mfa.mfa_service import mfa_service
 from auth_api.modules.users.passwords import hash_password, verify_password
 from auth_api.modules.users.user_entity import UserEntity
+from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
 
 
 _ROTATE_REFRESH_SCRIPT = """
@@ -192,7 +194,7 @@ class SessionService:
         attempts = self._redis.eval(_INCREMENT_ATTEMPT_SCRIPT, 1, key, ttl_seconds)
         return attempts <= limit
 
-    def ui_context(self, token: str) -> UiContextResponse | None:
+    def ui_context(self, token: str, *, include_account: bool = False) -> UiContextResponse | None:
         session = self.current_session(token)
         if session is None:
             return None
@@ -200,11 +202,29 @@ class SessionService:
         if state is None:
             return None
         roles, permission_keys = access_control_service.context_for_user(self._user_identifier(state["user_id"]))
+        account_profile = None
         with SessionLocal() as database:
             user = database.get(UserEntity, self._user_identifier(state["user_id"]))
+            setup_required = settings.AUTH_MFA_REQUIRED and not bool(user and (user.mfa_enabled or user.mfa_exempt))
+            if include_account and user is not None and not setup_required:
+                identifier = database.execute(select(
+                    UserIdentifierEntity.identifier_type, UserIdentifierEntity.masked_display,
+                ).where(
+                    UserIdentifierEntity.user_id == user.id,
+                    UserIdentifierEntity.deleted_at.is_(None),
+                    UserIdentifierEntity.verification_status != "legacy",
+                    UserIdentifierEntity.identifier_type != "BR_CNPJ",
+                ).order_by(
+                    (UserIdentifierEntity.id == user.preferred_identifier_id).desc(),
+                    UserIdentifierEntity.created_at, UserIdentifierEntity.id,
+                ).limit(1)).one_or_none()
+                account_profile = AccountProfileDisplay(
+                    name=user.name,
+                    document_type=identifier.identifier_type if identifier else None,
+                    document_masked=identifier.masked_display if identifier else None,
+                )
             preferred_locale = user.preferred_locale if user is not None else "en"
         fingerprint = sha256(f"{session.subject}:{session.session_id}".encode("utf-8")).hexdigest()
-        setup_required = settings.AUTH_MFA_REQUIRED and not bool(user and (user.mfa_enabled or user.mfa_exempt))
         return UiContextResponse(
             subject=session.subject,
             user_id=str(user.id),
@@ -216,6 +236,7 @@ class SessionService:
             roles=roles if not setup_required else [],
             permission_keys=permission_keys if not setup_required else [],
             capability_hash=fingerprint,
+            account_profile=account_profile,
         )
 
     def _create_session(self, user: UserEntity) -> LoginResponse:
