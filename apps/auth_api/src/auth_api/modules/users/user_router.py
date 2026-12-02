@@ -183,6 +183,7 @@ async def internal_identity_match(
 async def identity_summary(
     email: str,
     identifier_id: UUID | None = None,
+    personal_only: bool = False,
     x_rubrica_service: str | None = Header(default=None),
     x_rubrica_service_key: str | None = Header(default=None),
 ) -> UserIdentitySummary:
@@ -217,6 +218,8 @@ async def identity_summary(
             UserIdentifierEntity.deleted_at.is_(None),
             UserIdentifierEntity.verification_status != "legacy",
         )
+        if personal_only:
+            identifiers = identifiers.where(UserIdentifierEntity.identifier_type != "BR_CNPJ")
         if identifier_id is not None:
             identifiers = identifiers.where(UserIdentifierEntity.id == identifier_id)
         order = [UserIdentifierEntity.created_at, UserIdentifierEntity.id]

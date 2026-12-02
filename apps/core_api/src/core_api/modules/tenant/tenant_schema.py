@@ -42,10 +42,6 @@ class TenantCreate(BaseModel):
         return normalize_currency(value)
 
 
-class PersonalTenantCreate(TenantCreate):
-    identifier_id: UUID
-
-
 class TenantRead(BaseModel):
     id: UUID
     name: str

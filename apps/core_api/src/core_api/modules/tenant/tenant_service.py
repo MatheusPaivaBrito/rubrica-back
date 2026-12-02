@@ -1,3 +1,4 @@
+import httpx
 from datetime import datetime, timedelta
 from secrets import token_urlsafe
 
@@ -24,7 +25,7 @@ from core_api.modules.tenant.user_client import invite_auth_user, resolve_auth_u
 from shared_kernel.time.datetime_service import DateTimeService
 from core_api.modules.tenant.tenant_schema import (
     TenantBusinessConversion,
-    PersonalTenantCreate,
+    TenantCreate,
     TenantMemberCreate,
     TenantMemberInvitation,
     TenantMemberRead,
@@ -196,7 +197,7 @@ class TenantService:
 
     def create_personal_after_suspension(
         self,
-        payload: PersonalTenantCreate,
+        payload: TenantCreate,
         subject: str,
         user_id: str | None,
     ) -> TenantRead:
@@ -204,7 +205,10 @@ class TenantService:
 
         if not payload.country_code:
             raise WorkflowError("Choose the country for your personal workspace", 422)
-        document = identity_summary(subject, payload.identifier_id)
+        try:
+            document = identity_summary(subject, personal_only=True)
+        except (httpx.HTTPError, ValueError, AttributeError):
+            raise WorkflowError("Identity verification is temporarily unavailable", 503) from None
         if document.account_status != "active" or document.identifier_type in {None, "BR_CNPJ"}:
             raise WorkflowError("A registered personal identity document is required", 422, code="personal_document_required")
         try:

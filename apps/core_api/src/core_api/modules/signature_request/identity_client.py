@@ -14,10 +14,12 @@ class IdentitySummary:
     masked_display: str | None = None
 
 
-def identity_summary(email: str, identifier_id: UUID | None = None) -> IdentitySummary:
+def identity_summary(email: str, identifier_id: UUID | None = None, *, personal_only: bool = False) -> IdentitySummary:
     params = {"email": email.strip().lower()}
     if identifier_id is not None:
         params["identifier_id"] = str(identifier_id)
+    if personal_only:
+        params["personal_only"] = "true"
     try:
         response = httpx.get(
             f"{settings.AUTH_API_URL.rstrip('/')}/users/internal/identity-summary",
@@ -37,6 +39,8 @@ def identity_summary(email: str, identifier_id: UUID | None = None) -> IdentityS
             masked_display=payload.get("masked_display"),
         )
     except (httpx.HTTPError, ValueError, AttributeError):
+        if personal_only:
+            raise
         return IdentitySummary()
 
 

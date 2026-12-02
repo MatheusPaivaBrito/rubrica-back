@@ -23,7 +23,7 @@ from core_api.modules.tenant.tenant_entity import (
     TenantSeatRosterEntity,
 )
 from core_api.modules.tenant.tenant_schema import (
-    PersonalTenantCreate,
+    TenantCreate,
     TenantMemberInvitation,
     TenantSeatRosterUpdate,
     TenantTeamUpdate,
@@ -131,7 +131,7 @@ def test_downgrade_to_essential_automatically_keeps_only_administrator(team_db):
 
 
 def test_suspended_member_can_create_personal_workspace_without_restoring_business_access(team_db, monkeypatch):
-    monkeypatch.setattr(identity_client, "identity_summary", lambda *_: identity_client.IdentitySummary(
+    monkeypatch.setattr(identity_client, "identity_summary", lambda *_, **_options: identity_client.IdentitySummary(
         account_status="active", identifier_type="BR_CPF", issuing_country="BR",
     ))
     factory, tenant_id, _ = team_db
@@ -145,7 +145,7 @@ def test_suspended_member_can_create_personal_workspace_without_restoring_busine
     assert [item.tenant_id for item in state.suspended_tenants] == [tenant_id]
 
     personal = module.tenant_service.create_personal_after_suspension(
-        PersonalTenantCreate(name='Member 1', default_locale='pt-BR', country_code='BR', identifier_id=uuid4()),
+        TenantCreate(name='Member 1', default_locale='pt-BR', country_code='BR'),
         'member1@example.local',
         None,
     )
@@ -161,14 +161,14 @@ def test_suspended_member_can_create_personal_workspace_without_restoring_busine
 
 
 def test_personal_reactivation_recovers_account_with_no_workspace(team_db, monkeypatch):
-    monkeypatch.setattr(identity_client, "identity_summary", lambda *_: identity_client.IdentitySummary(
+    monkeypatch.setattr(identity_client, "identity_summary", lambda *_, **_options: identity_client.IdentitySummary(
         account_status="active", identifier_type="PASSPORT", issuing_country="US",
     ))
     service = module.tenant_service
     business_member = "member0@example.local"
     assert service.access_state(business_member).can_create_personal_tenant
     personal = service.create_personal_after_suspension(
-        PersonalTenantCreate(name="Personal", country_code="BR", identifier_id=uuid4()), business_member, None
+        TenantCreate(name="Personal", country_code="BR"), business_member, None
     )
     assert personal.kind == "personal"
     assert not service.access_state(business_member).can_create_personal_tenant
@@ -176,8 +176,8 @@ def test_personal_reactivation_recovers_account_with_no_workspace(team_db, monke
     subject = "outsider@example.local"
     assert service.access_state(subject).can_create_personal_tenant
     with pytest.raises(WorkflowError, match="Choose the country"):
-        service.create_personal_after_suspension(PersonalTenantCreate(name="Outsider", identifier_id=uuid4()), subject, None)
-    payload = PersonalTenantCreate(name="Outsider", country_code="JP", currency="USD", identifier_id=uuid4())
+        service.create_personal_after_suspension(TenantCreate(name="Outsider"), subject, None)
+    payload = TenantCreate(name="Outsider", country_code="JP", currency="USD")
     personal = service.create_personal_after_suspension(payload, subject, None)
     assert personal.currency == "JPY"
     assert service.create_personal_after_suspension(payload, subject, None).id == personal.id
@@ -192,16 +192,15 @@ def test_personal_reactivation_recovers_account_with_no_workspace(team_db, monke
 ])
 def test_personal_workspace_refuses_an_unavailable_or_nonpersonal_document(team_db, monkeypatch, document):
     subject = "outsider@example.local"
-    chosen = uuid4()
 
-    def lookup(email, identifier_id):
-        assert (email, identifier_id) == (subject, chosen)
+    def lookup(email, *, personal_only):
+        assert email == subject and personal_only
         return document
 
     monkeypatch.setattr(identity_client, "identity_summary", lookup)
     with pytest.raises(WorkflowError, match="personal identity document") as denied:
         module.tenant_service.create_personal_after_suspension(
-            PersonalTenantCreate(name="Outsider", country_code="BR", identifier_id=chosen), subject, None,
+            TenantCreate(name="Outsider", country_code="BR"), subject, None,
         )
     assert denied.value.status_code == 422
     assert not module.tenant_service.list_for(subject)
