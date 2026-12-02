@@ -62,6 +62,7 @@ class TenantMemberEntity(BaseEntity):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active", index=True)
     joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stamp_access: Mapped[str] = mapped_column(String(16), nullable=False, default="placement", server_default="placement")
+    edit_request_logo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     edit_branch_logo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     sign_company_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     own_files_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

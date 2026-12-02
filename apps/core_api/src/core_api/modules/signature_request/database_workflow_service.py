@@ -817,6 +817,7 @@ class DatabaseSignatureWorkflowService:
                 placement=placement,
                 branding=branding,
                 manage_branding=branding and member.role == "admin",
+                edit_request_logo=branding and (member.role == "admin" or member.edit_request_logo),
             )
 
     def stamp_configuration(self, request_id: str, actor_id: str) -> StampConfiguration:
@@ -890,7 +891,7 @@ class DatabaseSignatureWorkflowService:
             if member.role != "admin":
                 if payload.customization is not None:
                     raise WorkflowError("Only an administrator can change the default stamp", 403)
-                protected = ("primary_color", "show_logo", "logo_png_data_url")
+                protected = ("primary_color",) if member.edit_request_logo else ("primary_color", "show_logo", "logo_png_data_url")
                 for signer_id, signer_stamp in signer_customizations.items():
                     base_stamp = prior_customizations.get(str(signer_id)) or defaults or StampCustomization()
                     if any(getattr(base_stamp, field) != getattr(signer_stamp, field) for field in protected):

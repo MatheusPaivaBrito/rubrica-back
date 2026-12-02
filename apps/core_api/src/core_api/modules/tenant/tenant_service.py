@@ -694,7 +694,7 @@ class TenantService:
     def update_member_role(
         self, tenant_id: UUID, member_id: UUID, role: str, subject: str,
         *, scope: str | None = None, sign_company_only: bool | None = None,
-        stamp_access: str | None = None, edit_branch_logo: bool | None = None,
+        stamp_access: str | None = None, edit_branch_logo: bool | None = None, edit_request_logo: bool | None = None,
     ) -> TenantTeamRead:
         with SessionLocal.begin() as db:
             self._lock_team(db, tenant_id)
@@ -752,18 +752,27 @@ class TenantService:
                 )
             if scope is not None or sign_company_only is not None:
                 self._apply_member_document_scope(db, member, subject, scope, sign_company_only)
-            if stamp_access is not None or edit_branch_logo is not None:
+            if (
+                stamp_access is not None or edit_branch_logo is not None or edit_request_logo is not None
+                or (member.edit_request_logo and previous_role != role)
+            ):
                 tenant = db.get(TenantEntity, tenant_id)
                 if tenant is None or tenant.kind != "business":
                     raise WorkflowError("Stamp permissions require a business workspace", 409)
                 if edit_branch_logo is not None and tenant.parent_workspace_id is None:
                     raise WorkflowError("Logo editing can only be delegated for a branch", 409)
-                previous = {"stamp_access": member.stamp_access, "edit_branch_logo": member.edit_branch_logo}
+                previous = {"stamp_access": member.stamp_access, "edit_branch_logo": member.edit_branch_logo, "edit_request_logo": member.edit_request_logo}
                 if stamp_access is not None:
                     member.stamp_access = stamp_access
                 if edit_branch_logo is not None:
                     member.edit_branch_logo = edit_branch_logo
-                current = {"stamp_access": member.stamp_access, "edit_branch_logo": member.edit_branch_logo}
+                if edit_request_logo is not None:
+                    if edit_request_logo and (member.role != "member" or member.stamp_access != "configure"):
+                        raise WorkflowError("Request logo editing requires permission to configure stamps", 409)
+                    member.edit_request_logo = edit_request_logo
+                elif member.role != "member" or member.stamp_access != "configure":
+                    member.edit_request_logo = False
+                current = {"stamp_access": member.stamp_access, "edit_branch_logo": member.edit_branch_logo, "edit_request_logo": member.edit_request_logo}
                 if previous != current:
                     self._audit(db, tenant_id, subject, "tenant.member_stamp_permissions_updated", {
                         "member_id": str(member.id), "previous": previous, "current": current,
@@ -828,6 +837,7 @@ class TenantService:
                     member.sign_company_only = False
                     member.stamp_access = "placement"
                     member.edit_branch_logo = False
+                    member.edit_request_logo = False
             self._audit(db, tenant_id, subject, "tenant.member_access_changed", {
                 "member_id": str(member.id), "action": action, "status": member.status,
             })

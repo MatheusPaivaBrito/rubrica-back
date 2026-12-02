@@ -4016,12 +4016,12 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
     case = representative_draft
     lookup = case.workflow.stamp_capabilities
     assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
-        "placement": True, "branding": False, "manage_branding": False, "self_personal_signer": False,
+        "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
     }
     with SessionLocal.begin() as db:
         _qa_membership(db, case.tenant_id, case.member).stamp_access = "configure"
     assert case.as_user(case.member, lookup, case.request.id, case.member).model_dump() == {
-        "placement": True, "branding": True, "manage_branding": False, "self_personal_signer": False,
+        "placement": True, "branding": True, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
     }
     with SessionLocal.begin() as db:
         _qa_membership(db, case.tenant_id, case.member).stamp_access = "default"
@@ -4040,7 +4040,7 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
         )):
             member.status = "suspended"
     assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
-        "placement": True, "branding": False, "manage_branding": False, "self_personal_signer": True,
+        "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
     }
 
     with SessionLocal.begin() as db:
@@ -4048,7 +4048,7 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
         account.current_product_code = "rubrica_team"
         db.scalar(select(SignatureRequestEntity).where(SignatureRequestEntity.id == case.request.id)).status = "open"
     assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
-        "placement": False, "branding": False, "manage_branding": False, "self_personal_signer": False,
+        "placement": False, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
     }
 
 
@@ -4599,3 +4599,56 @@ def test_new_signer_defaults_to_timestamp_only_with_brazilian_identity_and_entit
     assert signer.signature_mode.value == expected
     with SessionLocal() as db:
         assert db.get(SignerEntity, signer.id).signature_mode == expected
+
+
+@pytest.mark.parametrize(("allowed", "action", "expected"), [
+    (False, "replace", 403), (False, "remove", 403),
+    (True, "replace", None), (True, "remove", None), (True, "change color", 403),
+])
+def test_request_logo_delegation_is_checked_when_saving(configured_stamp_draft, allowed, action, expected):
+    from base64 import b64encode
+
+    from PIL import Image
+
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    draft = configured_stamp_draft
+    case = draft.case
+
+    def logo(color):
+        buffer = BytesIO()
+        Image.new("RGB", (16, 8), color).save(buffer, format="PNG")
+        return "data:image/png;base64," + b64encode(buffer.getvalue()).decode()
+
+    inherited = StampCustomization(primary_color="#503991", show_logo=True, logo_png_data_url=logo("red"))
+    with SessionLocal.begin() as db:
+        row = db.get(SignatureRequestEntity, case.request.id)
+        row.stamp_customization_snapshot = inherited.model_dump(mode="json")
+
+    if allowed:
+        case.as_user(
+            case.owner, tenant_service.update_member_role,
+            case.tenant_id, case.member_id, "member", case.owner, edit_request_logo=True,
+        )
+
+    capabilities = case.as_user(case.member, case.workflow.stamp_capabilities, case.request.id, case.member)
+    assert capabilities.edit_request_logo is allowed
+    assert not capabilities.manage_branding
+
+    changes = {
+        "replace": {"logo_png_data_url": logo("blue")},
+        "remove": {"show_logo": False, "logo_png_data_url": None},
+        "change color": {"primary_color": "#111111"},
+    }[action]
+    candidate = StampCustomization.model_validate(inherited.model_dump() | changes)
+    payload = StampConfiguration(placements=[draft.position], signer_customizations={draft.first.id: candidate})
+    if expected:
+        with pytest.raises(WorkflowError) as denied:
+            case.as_user(case.member, case.workflow.save_stamp_configuration, case.request.id, case.member, payload)
+        assert denied.value.status_code == expected
+    else:
+        case.as_user(case.member, case.workflow.save_stamp_configuration, case.request.id, case.member, payload)
+
+    stored = case.as_user(case.member, case.workflow.stamp_configuration, case.request.id, case.member)
+    assert stored.customization == inherited
+    assert stored.signer_customizations.get(draft.first.id) == (None if expected else candidate)

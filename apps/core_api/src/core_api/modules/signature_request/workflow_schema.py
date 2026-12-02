@@ -217,6 +217,7 @@ class StampCapabilitiesRead(BaseModel):
     placement: bool = False
     branding: bool = False
     manage_branding: bool = False
+    edit_request_logo: bool = False
     self_personal_signer: bool = False
 
 
