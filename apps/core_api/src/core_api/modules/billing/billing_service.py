@@ -487,9 +487,11 @@ class BillingService:
                     "Use the billing portal to change the existing subscription",
                     409,
                 )
-            if account.status == "active" and self._normalize_product_code(
-                product_code
-            ) == self._normalize_product_code(account.current_product_code):
+            activating_test_subscription = self._can_activate_test_subscription(tenant, account)
+            if (
+                account.status == "active" and not activating_test_subscription
+                and product_code == self._normalize_product_code(account.current_product_code)
+            ):
                 raise WorkflowError(
                     "The selected plan is already active",
                     409,
@@ -510,7 +512,8 @@ class BillingService:
                         name=tenant.name,
                         metadata={"tenant_id": str(tenant.id)},
                     )
-                    account.provider = settings.BILLING_PROVIDER
+                    if not activating_test_subscription:
+                        account.provider = settings.BILLING_PROVIDER
                     account.provider_customer_id = customer.id
                 checkout = provider.create_checkout_session(
                     customer_id=account.provider_customer_id,
@@ -1240,6 +1243,19 @@ class BillingService:
         )
 
     @staticmethod
+    def _can_activate_test_subscription(tenant: TenantEntity | None, account: BillingAccountEntity) -> bool:
+        return bool(
+            settings.ENVIRONMENT == "staging" and settings.BILLING_PROVIDER == "stripe"
+            and tenant and tenant.kind == "business" and tenant.status == "active"
+            and tenant.parent_workspace_id is None and tenant.workspace_closed_at is None
+            and account.provider == "fake" and account.status == "active"
+            and not account.complimentary_lifetime
+            and (not account.provider_customer_id or account.provider_customer_id.startswith("cus_"))
+            and not account.provider_subscription_id
+            and account.current_product_code in BillingService.BUSINESS_PRODUCT_CODES
+        )
+
+    @staticmethod
     def _normalize_product_code(product_code: object) -> str:
         return normalize_product_code(product_code)
 
@@ -1558,6 +1574,7 @@ class BillingService:
         with SessionLocal.begin() as database:
             tenant_service.require_role(database, tenant_id, subject, roles, allow_over_limit=True)
             account = BillingService._account_entity(database, tenant_id)
+            tenant = database.get(TenantEntity, tenant_id) if account.provider == "fake" else None
             unlimited = BillingService._has_unlimited_signatures(account)
             paid_access = BillingService._paid_access_enabled(account)
             plan = BillingService._plan(account)
@@ -1620,6 +1637,7 @@ class BillingService:
                 team_management=TEAM_MANAGEMENT in plan.entitlements,
                 usage_period_starts_at=account.usage_period_starts_at,
                 complimentary_lifetime=account.complimentary_lifetime,
+                can_activate_test_subscription=BillingService._can_activate_test_subscription(tenant, account),
                 created_at=account.created_at,
             )
 

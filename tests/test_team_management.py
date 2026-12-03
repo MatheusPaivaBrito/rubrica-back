@@ -1085,3 +1085,47 @@ def test_capacity_changes_apply_once_after_matching_paid_invoice(
         assert service._apply_event(db, "invoice.payment_succeeded", invoice, tenant_id) is True
         assert (account.contracted_seats, service._active_plan_file_limit(account), account.current_product_code) == expected
         assert service._apply_event(db, "invoice.payment_succeeded", invoice, tenant_id) is False
+
+
+def test_staging_seed_can_subscribe_to_its_current_business_plan_without_losing_test_access(team_db, monkeypatch):
+    from core_api.infrastructure.settings import settings
+    from core_api.modules.billing import billing_service as billing
+    from core_api.modules.billing.providers.fake_provider import FakeBillingProvider
+    from core_api.modules.billing.providers.protocol import ProviderCustomer
+    from core_api.modules.tenant import business_upgrade_review as review
+
+    factory, tenant_id, _ = team_db
+    monkeypatch.setattr(settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(settings, "BILLING_PROVIDER", "stripe")
+    monkeypatch.setattr(settings, "STRIPE_PRICE_TEAM_MONTHLY_BRL", "price_test_team")
+    monkeypatch.setattr(review, "SessionLocal", factory)
+    monkeypatch.setattr(billing, "SessionLocal", factory)
+    with factory.begin() as db:
+        tenant = db.get(TenantEntity, tenant_id)
+        tenant.country_code = "BR"
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        account.provider = "fake"
+
+    class TestStripeProvider(FakeBillingProvider):
+        customer_count = 0
+
+        def create_customer(self, **_kwargs):
+            self.customer_count += 1
+            return ProviderCustomer("cus_seed_checkout")
+
+    provider = TestStripeProvider()
+    service = billing.BillingService(provider)
+    admin = "member0@example.local"
+    assert service.account(tenant_id, admin).can_activate_test_subscription
+    for _ in range(2):
+        checkout = service.create_checkout(tenant_id, admin, "rubrica_team")
+        assert f"tenant={tenant_id}&checkout=success" in checkout.checkout_url
+    assert provider.customer_count == 1
+    after = service.account(tenant_id, admin)
+    assert after.status == "active" and after.provider == "fake"
+    assert after.provider_subscription_id is None and after.can_activate_test_subscription
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert not service.account(tenant_id, admin).can_activate_test_subscription
+    with pytest.raises(WorkflowError, match="already active"):
+        service.create_checkout(tenant_id, admin, "rubrica_team")

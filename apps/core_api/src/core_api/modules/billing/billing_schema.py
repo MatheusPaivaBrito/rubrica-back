@@ -50,6 +50,7 @@ class BillingAccountRead(BaseModel):
     team_management: bool
     usage_period_starts_at: datetime | None
     complimentary_lifetime: bool
+    can_activate_test_subscription: bool = False
     created_at: datetime
 
 
