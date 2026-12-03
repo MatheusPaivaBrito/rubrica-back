@@ -14,15 +14,15 @@ def test_professional_expansion_adds_twenty_documents_per_seat() -> None:
     plan = CATALOG[PROFESSIONAL]
 
     assert normalized_seats(plan, 9) == 9
-    assert document_limit(plan, 9) == 200
+    assert document_limit(plan, 120) == 200
 
 
 def test_team_starts_with_two_hundred_twenty_documents() -> None:
     plan = CATALOG[TEAM]
 
     assert normalized_seats(plan, 10) == 10
-    assert document_limit(plan, 10) == 220
-    assert document_limit(plan, 12) == 260
+    assert document_limit(plan) == 220
+    assert document_limit(plan, 40) == 260
 
 
 def test_lifetime_is_team_capability_with_ten_seats_and_unlimited_documents() -> None:

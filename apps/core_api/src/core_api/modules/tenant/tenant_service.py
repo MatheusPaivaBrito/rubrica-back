@@ -425,7 +425,7 @@ class TenantService:
                 member.role == "admin" and tenant and tenant.kind == "business"
                 and tenant.parent_workspace_id is None and tenant.status == "active"
                 and account and account.status == "active"
-                and account.current_product_code == "rubrica_team"
+                and account.current_product_code in {"rubrica_intermediate", "rubrica_team"}
             ),
             current_seat_member_ids=[m.id for m in members if m.status == "active"],
             next_cycle_member_ids=(

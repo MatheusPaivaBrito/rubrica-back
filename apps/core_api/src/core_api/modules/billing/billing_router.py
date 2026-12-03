@@ -5,6 +5,11 @@ from uuid import UUID
 from core_api.infrastructure.auth_context import AuthContext, require_permission
 from core_api.modules.billing.billing_schema import (
     BillingAccountRead,
+    BillingCapacityChangeRead,
+    BillingCapacityConfirm,
+    BillingCapacityQuoteCreate,
+    BillingCapacityQuoteRead,
+    BillingCapacityRead,
     BillingPlanPriceRead,
     BillingCheckoutRead,
     BillingCheckoutCreate,
@@ -18,9 +23,33 @@ from core_api.modules.billing.billing_schema import (
     BillingWebhookRead,
 )
 from core_api.modules.billing.billing_service import billing_service
+from core_api.modules.billing.capacity_service import confirm_capacity, current_capacity, quote_capacity
 
 
 router = APIRouter(prefix="/billing", tags=["billing"])
+
+
+@router.get("/tenants/{tenant_id}/capacity", response_model=BillingCapacityRead)
+def read_capacity(
+    tenant_id: UUID, context: AuthContext = Depends(require_permission("documents:read")),
+) -> BillingCapacityRead:
+    return current_capacity(tenant_id, context.subject)
+
+
+@router.post("/tenants/{tenant_id}/capacity/quote", response_model=BillingCapacityQuoteRead)
+def preview_capacity(
+    tenant_id: UUID, payload: BillingCapacityQuoteCreate,
+    context: AuthContext = Depends(require_permission("documents:write")),
+) -> BillingCapacityQuoteRead:
+    return quote_capacity(tenant_id, context.subject, payload)
+
+
+@router.post("/tenants/{tenant_id}/capacity/confirm", response_model=BillingCapacityChangeRead)
+def purchase_capacity(
+    tenant_id: UUID, payload: BillingCapacityConfirm,
+    context: AuthContext = Depends(require_permission("documents:write")),
+) -> BillingCapacityChangeRead:
+    return confirm_capacity(tenant_id, context.subject, payload.token)
 
 
 @router.get("/tenants/{tenant_id}/payments", response_model=list[BillingPaymentRead])

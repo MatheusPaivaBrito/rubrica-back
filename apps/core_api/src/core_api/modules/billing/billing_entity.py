@@ -33,6 +33,9 @@ class BillingAccountEntity(BaseEntity):
         default=1,
         server_default="1",
     )
+    extra_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    legacy_seat_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    pending_extra_documents: Mapped[int | None] = mapped_column(Integer)
     pending_product_code: Mapped[str | None] = mapped_column(String(80))
     pending_contracted_seats: Mapped[int | None] = mapped_column(Integer)
     pending_change_kind: Mapped[str | None] = mapped_column(String(24))

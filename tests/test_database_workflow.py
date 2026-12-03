@@ -3304,16 +3304,17 @@ def test_extended_billing_api_and_signature_consumption_agree_at_grace_boundary(
 
 
 @pytest.mark.parametrize(
-    ("product", "status", "seats", "lifetime", "plan", "expected_seats", "files"),
+    ("product", "status", "seats", "legacy_documents", "lifetime", "plan", "expected_seats", "files"),
     [
-        pytest.param("rubrica_mvp", "active", 30, False, "rubrica_base", 1, 20, id="qa400-bl-09-legacy-essential-ignores-seats"),
-        pytest.param("rubrica_intermediate", "active", 5, False, "rubrica_intermediate", 5, 120, id="qa400-bl-10-professional-paid-extras"),
-        pytest.param("rubrica_team", "active", 2, False, "rubrica_team", 10, 220, id="qa400-bl-11-team-capacity-floor"),
-        pytest.param("rubrica_base", "cancelled", 15, True, "rubrica_lifetime", 10, None, id="qa400-bl-12-lifetime-survives-stripe-cancellation"),
+        pytest.param("rubrica_mvp", "active", 30, 0, False, "rubrica_base", 1, 20, id="qa400-bl-09-legacy-essential-ignores-seats"),
+        pytest.param("rubrica_intermediate", "active", 5, 40, False, "rubrica_intermediate", 5, 120, id="qa400-bl-10-legacy-document-benefit-preserved"),
+        pytest.param("rubrica_intermediate", "active", 5, 0, False, "rubrica_intermediate", 5, 80, id="professional-extra-seats-keep-document-limit"),
+        pytest.param("rubrica_team", "active", 2, 0, False, "rubrica_team", 10, 220, id="qa400-bl-11-team-capacity-floor"),
+        pytest.param("rubrica_base", "cancelled", 15, 0, True, "rubrica_lifetime", 10, None, id="qa400-bl-12-lifetime-survives-stripe-cancellation"),
     ],
 )
 def test_extended_billing_capacity_and_entitlements_are_scoped(
-    storage_workspaces, product, status, seats, lifetime, plan, expected_seats, files,
+    storage_workspaces, product, status, seats, legacy_documents, lifetime, plan, expected_seats, files,
 ):
     case = storage_workspaces
     with SessionLocal.begin() as db:
@@ -3321,6 +3322,7 @@ def test_extended_billing_capacity_and_entitlements_are_scoped(
         account.status = status
         account.current_product_code = product
         account.contracted_seats = seats
+        account.legacy_seat_documents = legacy_documents
         account.complimentary_lifetime = lifetime
         account.files_uploaded_in_period = 4
     own = billing_service.account(case.tenant_id, case.owner)

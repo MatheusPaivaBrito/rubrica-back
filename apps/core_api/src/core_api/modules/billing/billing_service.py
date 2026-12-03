@@ -58,6 +58,7 @@ from core_api.modules.signature_request.workflow_service import WorkflowError
 from core_api.modules.tenant.business_upgrade_review import (
     activate_paid_business_workspace,
     prepare_business_checkout,
+    require_branch_plan,
 )
 from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
 from core_api.modules.tenant.tenant_service import billing_currency_for_country, tenant_service
@@ -107,6 +108,14 @@ class BillingService:
             tenant_service.require_role(database, tenant_id, subject, {"admin"}, allow_over_limit=True)
             tenant = database.get(TenantEntity, tenant_id)
             country = (tenant.country_code or "").strip() if tenant else ""
+            account = (
+                database.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id, deleted_at=None))
+                if getattr(tenant, "kind", None) == "business" and tenant.parent_workspace_id is None else None
+            )
+            branch_plan = (
+                account.current_product_code if account and account.status == "active"
+                and account.current_product_code in self.BUSINESS_PRODUCT_CODES else None
+            )
         if not country or settings.BILLING_PROVIDER != "stripe" or not settings.STRIPE_SECRET_KEY:
             return []
 
@@ -121,6 +130,13 @@ class BillingService:
                     continue
                 request = _catalog_workers.submit(provider.catalog_price, price_id)
                 requests.append((product_code, interval, request))
+        if branch_plan:
+            try:
+                price_id = self._price_for_branch(currency, branch_plan)
+            except WorkflowError:
+                pass
+            else:
+                requests.append(("rubrica_branch", "month", _catalog_workers.submit(provider.catalog_price, price_id)))
 
         prices = []
         for product_code, interval, request in requests:
@@ -261,13 +277,13 @@ class BillingService:
                 )
             current_seats = self.contracted_seat_count(account)
             product_code, recurring, documents = self._seat_quote_values(
-                target_seats, billing_interval
+                target_seats, billing_interval, self._plan(account).code
             )
             effective = "immediate" if target_seats > current_seats else "next_renewal"
             return BillingSeatQuoteRead(
                 target_product_code=product_code,
                 target_seats=target_seats,
-                documents_limit=documents,
+                documents_limit=self._active_plan_file_limit(account) or documents,
                 recurring_amount_minor=recurring,
                 currency="BRL",
                 billing_interval=billing_interval,
@@ -326,10 +342,11 @@ class BillingService:
                     "Seat reductions must be scheduled for the next renewal", 409
                 )
             product_code, _amount, _documents = self._seat_quote_values(
-                target_seats, billing_interval
+                target_seats, billing_interval, self._plan(account).code
             )
-            base_price_id = self._price_for_currency(
-                tenant.currency, product_code, billing_interval
+            base_price_id = (
+                self._price_for_branch(tenant.currency, product_code) if tenant.parent_workspace_id is not None
+                else self._price_for_currency(tenant.currency, product_code, billing_interval)
             )
             seat_price_id = self._seat_price_for_currency(
                 tenant.currency, billing_interval
@@ -370,20 +387,19 @@ class BillingService:
 
     @classmethod
     def _seat_quote_values(
-        cls, target_seats: int, billing_interval: str
+        cls, target_seats: int, billing_interval: str, product_code: str,
     ) -> tuple[str, int, int]:
+        base_seats = cls.PLAN_MEMBER_LIMITS.get(product_code)
+        if base_seats is None:
+            raise WorkflowError("Only Professional and Team subscriptions support extra seats", 409)
+        if target_seats < base_seats:
+            raise WorkflowError("Seat total cannot be lower than the included seats", 422)
         prices = cls.BRL_RECURRING_PRICES[billing_interval]
-        if target_seats < 10:
-            return (
-                "rubrica_intermediate",
-                prices["professional"]
-                + (target_seats - 3) * prices["seat"],
-                80 + (target_seats - 3) * 20,
-            )
+        base_price = prices["professional" if product_code == "rubrica_intermediate" else "team"]
         return (
-            "rubrica_team",
-            prices["team"] + (target_seats - 10) * prices["seat"],
-            220 + (target_seats - 10) * 20,
+            product_code,
+            base_price + (target_seats - base_seats) * prices["seat"],
+            cls.PLAN_FILE_LIMITS[product_code],
         )
 
     def consume_signature(self, database, tenant_id: UUID) -> None:
@@ -438,8 +454,8 @@ class BillingService:
         source_tenant_id = tenant_id
         product_code = self._normalize_product_code(product_code)
         if branch_review_id is not None:
-            if product_code != "rubrica_team" or billing_interval != "month":
-                raise WorkflowError("Branches require the monthly Team branch price", 422)
+            if billing_interval != "month":
+                raise WorkflowError("Additional branches are billed monthly", 422)
             destination_id = prepare_business_checkout(tenant_id, subject, branch_review_id=branch_review_id)
         else:
             destination_id = (
@@ -448,6 +464,10 @@ class BillingService:
             )
         provider = self._get_provider()
         with SessionLocal.begin() as database:
+            if branch_review_id is not None:
+                tenant_service.require_role(database, source_tenant_id, subject, {"admin"}, allow_over_limit=True)
+                source = database.get(TenantEntity, source_tenant_id, with_for_update=True)
+                product_code = require_branch_plan(database, source)
             if destination_id == tenant_id:
                 tenant_service.require_role(database, tenant_id, subject, {"admin"}, allow_over_limit=True)
             tenant_id = destination_id
@@ -475,10 +495,10 @@ class BillingService:
                     409,
                 )
             currency = billing_currency_for_country(tenant.country_code.strip())
-            if branch_review_id is not None:
-                price_id = getattr(settings, f"STRIPE_PRICE_TEAM_BRANCH_MONTHLY_{currency}", None)
-                if not price_id:
-                    raise WorkflowError(f"Stripe Team branch price is not configured in {currency}", 503)
+            if tenant.parent_workspace_id is not None:
+                if branch_review_id is None:
+                    raise WorkflowError("Manage branch subscriptions from the parent workspace", 409)
+                price_id = self._price_for_branch(currency, product_code)
             else:
                 price_id = self._price_for_currency(currency, product_code, billing_interval)
             if tenant.status == "pending_billing":
@@ -540,6 +560,10 @@ class BillingService:
                     raise WorkflowError("Tenant not found", 404)
                 if tenant.kind == "personal" and self._normalize_product_code(product_code) in self.BUSINESS_PRODUCT_CODES:
                     raise WorkflowError("Request a business workspace before upgrading", 409)
+                if tenant.kind == "business" and self._normalize_product_code(product_code) not in self.BUSINESS_PRODUCT_CODES:
+                    raise WorkflowError("Essential requires a personal workspace", 409)
+                if tenant.parent_workspace_id is not None:
+                    raise WorkflowError("Branch subscriptions use the branch plan", 409)
                 price_id = self._price_for_currency(tenant.currency, product_code, billing_interval)
                 return_url = f"{settings.PUBLIC_WEB_URL.rstrip('/')}/plan?tenant={tenant_id}"
                 portal = provider.create_portal_session(
@@ -1037,12 +1061,15 @@ class BillingService:
             account.current_product_code = account.pending_product_code
         if account.pending_contracted_seats is not None:
             account.contracted_seats = account.pending_contracted_seats
+        if getattr(account, "pending_extra_documents", None) is not None:
+            account.extra_documents = account.pending_extra_documents
         BillingService._clear_pending_change(account)
 
     @staticmethod
     def _clear_pending_change(account: BillingAccountEntity) -> None:
         account.pending_product_code = None
         account.pending_contracted_seats = None
+        account.pending_extra_documents = None
         account.pending_change_kind = None
         account.pending_change_effective_at = None
         account.pending_provider_invoice_id = None
@@ -1202,13 +1229,8 @@ class BillingService:
 
     @staticmethod
     def _active_plan_file_limit(account: BillingAccountEntity) -> int | None:
-        plan = BillingService._plan(account)
-        if plan.code == "rubrica_free":
-            return None
-        return document_limit(
-            plan,
-            normalized_seats(plan, getattr(account, "contracted_seats", None)),
-        )
+        extras = (getattr(account, "extra_documents", 0) or 0) + (getattr(account, "legacy_seat_documents", 0) or 0)
+        return document_limit(BillingService._plan(account), extras)
 
     @staticmethod
     def _subscription_requires_portal(account: BillingAccountEntity) -> bool:
@@ -1272,6 +1294,7 @@ class BillingService:
                     settings.STRIPE_PRICE_ESSENTIAL_ANNUAL_JPY,
                 ),
                 "rubrica_intermediate": (
+                    *BillingService._configured_prices("PROFESSIONAL_BRANCH", "MONTHLY").values(),
                     settings.STRIPE_PRICE_PROFESSIONAL_MONTHLY_BRL,
                     settings.STRIPE_PRICE_PROFESSIONAL_MONTHLY_USD,
                     settings.STRIPE_PRICE_PROFESSIONAL_MONTHLY_EUR,
@@ -1327,26 +1350,20 @@ class BillingService:
             account.current_product_code
         )
         base_seats = BillingService.PLAN_MEMBER_LIMITS.get(plan_code, 1)
-        seat_prices = {
-            value
-            for value in (
-                settings.STRIPE_PRICE_SEAT_MONTHLY_BRL,
-                settings.STRIPE_PRICE_SEAT_MONTHLY_USD,
-                settings.STRIPE_PRICE_SEAT_MONTHLY_EUR,
-                settings.STRIPE_PRICE_SEAT_MONTHLY_JPY,
-                settings.STRIPE_PRICE_SEAT_ANNUAL_BRL,
-                settings.STRIPE_PRICE_SEAT_ANNUAL_USD,
-                settings.STRIPE_PRICE_SEAT_ANNUAL_EUR,
-                settings.STRIPE_PRICE_SEAT_ANNUAL_JPY,
-            )
-            if value
-        }
-        extras = 0
+        seat_prices = BillingService._configured_seat_price_ids()
+        document_prices = set(BillingService._configured_prices("DOCUMENT_PACK", "MONTHLY").values()) - {None}
+        seats = 0
+        documents = 0
         for item in (resource.get("items") or {}).get("data") or []:
             price = item.get("price") or item.get("plan") or {}
-            if str(price.get("id") or "") in seat_prices:
-                extras += max(int(item.get("quantity") or 0), 0)
-        account.contracted_seats = base_seats + extras
+            quantity = max(int(item.get("quantity") or 0), 0)
+            if price.get("id") in seat_prices:
+                seats += quantity
+            if price.get("id") in document_prices:
+                documents += quantity
+        account.contracted_seats = base_seats + seats
+        if "items" in resource:
+            account.extra_documents = documents if plan_code in BillingService.BUSINESS_PRODUCT_CODES else 0
 
     @staticmethod
     def _subscription_period(resource) -> tuple[datetime | None, datetime | None]:
@@ -1432,6 +1449,16 @@ class BillingService:
                 f"Stripe price is not configured for {product_code} in {currency}",
                 503,
             )
+        return price_id
+
+    @classmethod
+    def _price_for_branch(cls, currency: str, product_code: str) -> str:
+        branch = {"rubrica_intermediate": "PROFESSIONAL_BRANCH", "rubrica_team": "TEAM_BRANCH"}.get(product_code)
+        if branch is None:
+            raise WorkflowError("An active business plan is required for branch billing", 409)
+        price_id = cls._configured_prices(branch, "MONTHLY").get(currency.upper())
+        if not price_id:
+            raise WorkflowError(f"Stripe branch price is not configured in {currency}", 503)
         return price_id
 
     @staticmethod

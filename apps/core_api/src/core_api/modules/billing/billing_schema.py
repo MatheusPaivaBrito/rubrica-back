@@ -3,7 +3,7 @@ from uuid import UUID
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class BillingPlanPriceRead(BaseModel):
@@ -121,3 +121,46 @@ class BillingPaymentRead(BaseModel):
     paid_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class BillingCapacityLine(BaseModel):
+    kind: Literal["plan", "seat", "document"]
+    quantity: int
+    unit_amount_minor: int
+
+
+class BillingCapacityRead(BaseModel):
+    currency: str
+    billing_interval: Literal["month", "year"]
+    lines: list[BillingCapacityLine]
+    recurring_subtotal_minor: int
+    can_purchase: bool
+    pending_payment: bool
+    invoice_url: str | None = None
+
+
+class BillingCapacityQuoteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seats: int = Field(default=0, ge=0, le=999, strict=True)
+    documents: int = Field(default=0, ge=0, le=100_000, strict=True)
+    upgrade_to_team: bool = False
+
+
+class BillingCapacityQuoteRead(BillingCapacityRead):
+    token: str
+    estimated_proration_minor: int
+    contracted_seats: int
+    documents_limit: int
+    team_alternative_subtotal_minor: int | None = None
+
+
+class BillingCapacityConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(max_length=4096)
+
+
+class BillingCapacityChangeRead(BaseModel):
+    status: Literal["applied", "pending_payment"]
+    invoice_url: str | None = None

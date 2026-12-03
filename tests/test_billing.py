@@ -65,10 +65,11 @@ def test_team_plan_limits() -> None:
     ("seats", "interval", "product", "amount", "documents"),
     [
         (3, "month", "rubrica_intermediate", 6990, 80),
-        (9, "month", "rubrica_intermediate", 13848, 200),
+        (9, "month", "rubrica_intermediate", 13848, 80),
         (10, "month", "rubrica_team", 14990, 220),
-        (11, "month", "rubrica_team", 16133, 240),
-        (9, "year", "rubrica_intermediate", 138564, 200),
+        (10, "month", "rubrica_intermediate", 14991, 80),
+        (11, "month", "rubrica_team", 16133, 220),
+        (9, "year", "rubrica_intermediate", 138564, 80),
         (10, "year", "rubrica_team", 149990, 220),
     ],
 )
@@ -79,7 +80,7 @@ def test_seat_quote_normalizes_plan_price_and_documents(
     amount: int,
     documents: int,
 ) -> None:
-    assert BillingService._seat_quote_values(seats, interval) == (
+    assert BillingService._seat_quote_values(seats, interval, product) == (
         product,
         amount,
         documents,

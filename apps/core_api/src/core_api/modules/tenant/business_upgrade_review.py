@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from core_api.infrastructure.database.connection import BaseEntity, SessionLocal
 from core_api.modules.billing.billing_entity import BillingAccountEntity
+from core_api.modules.billing.plan_catalog import PROFESSIONAL, TEAM
 from core_api.modules.signature_request.workflow_service import WorkflowError
 from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
 from core_api.modules.tenant.tenant_identity import InvalidBusinessIdentifierError, protect_cnpj
@@ -129,15 +130,16 @@ def record_decision(review_id: UUID, decision: Literal["approved", "rejected"], 
         raise WorkflowError("The CNPJ already has an approved business review", 409) from exc
 
 
-def require_branch_plan(db, tenant: TenantEntity | None) -> None:
+def require_branch_plan(db, tenant: TenantEntity | None) -> str:
     if tenant is None or tenant.kind != "business" or tenant.parent_workspace_id is not None or tenant.status != "active" or tenant.workspace_closed_at is not None:
         raise WorkflowError("Branches require an active root business workspace", 409)
     account = db.scalar(select(BillingAccountEntity).where(
         BillingAccountEntity.tenant_id == tenant.id,
         BillingAccountEntity.deleted_at.is_(None),
     ).with_for_update())
-    if account is None or account.status != "active" or account.current_product_code != "rubrica_team":
-        raise WorkflowError("Branches require an active Team subscription", 409)
+    if account is None or account.status != "active" or account.current_product_code not in {PROFESSIONAL, TEAM}:
+        raise WorkflowError("Branches require an active Professional or Team subscription", 409)
+    return account.current_product_code
 
 
 def list_branch_reviews(tenant_id: UUID, subject: str) -> list[BusinessUpgradeReviewRead]:

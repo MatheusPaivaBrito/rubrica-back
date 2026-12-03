@@ -80,9 +80,6 @@ CATALOG = {
     ),
 }
 
-ADDITIONAL_SEAT_DOCUMENTS = 20
-
-
 def normalize_product_code(product_code: object) -> str:
     value = str(product_code or ESSENTIAL)
     return ESSENTIAL if value == "rubrica_mvp" else value
@@ -102,8 +99,7 @@ def normalized_seats(plan: PlanDefinition, contracted_seats: int | None) -> int:
     return max(contracted_seats or plan.included_seats, plan.included_seats)
 
 
-def document_limit(plan: PlanDefinition, seats: int) -> int | None:
+def document_limit(plan: PlanDefinition, extra_documents: int = 0) -> int | None:
     if plan.included_documents is None:
         return None
-    extras = max(seats - plan.included_seats, 0)
-    return plan.included_documents + extras * ADDITIONAL_SEAT_DOCUMENTS
+    return plan.included_documents + (max(extra_documents, 0) if plan.allows_seat_expansion else 0)

@@ -502,8 +502,10 @@ def test_business_review_does_not_convert_or_activate_personal_workspace(team_db
         assert db.get(review.BusinessUpgradeReviewEntity, requested.id).reviewed_by == "operator"
 
 
-@pytest.mark.parametrize("branch", [False, True])
-def test_approved_business_checkout_activates_separate_workspace_only_after_paid_invoice(team_db, monkeypatch, branch):
+@pytest.mark.parametrize("branch_plan", [None, "rubrica_team", "rubrica_intermediate"])
+def test_approved_business_checkout_activates_separate_workspace_only_after_paid_invoice(team_db, monkeypatch, branch_plan):
+    branch = branch_plan is not None
+    product = branch_plan or "rubrica_team"
     from core_api.modules.billing import billing_service as billing
     from core_api.modules.billing.billing_service import BillingService
     from core_api.modules.billing.providers.fake_provider import FakeBillingProvider
@@ -519,6 +521,7 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
     monkeypatch.setattr(BillingService, "_price_for_currency", staticmethod(lambda *_args: "price_test"))
     monkeypatch.setattr(BillingService, "_record_payment", staticmethod(lambda *_args: True))
     monkeypatch.setattr(settings, "STRIPE_PRICE_TEAM_BRANCH_MONTHLY_BRL", "price_test_branch")
+    monkeypatch.setattr(settings, "STRIPE_PRICE_PROFESSIONAL_BRANCH_MONTHLY_BRL", "price_professional_branch")
     with factory.begin() as db:
         source = db.get(TenantEntity, tenant_id)
         source.kind = "business" if branch else "personal"
@@ -526,13 +529,20 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
         db.scalar(select(BillingAccountEntity)).current_product_code = "rubrica_base"
 
     subject = "member0@example.local"
-    service = BillingService(FakeBillingProvider())
+    class RecordingProvider(FakeBillingProvider):
+        def create_checkout_session(self, **kwargs):
+            self.price_id = kwargs["price_id"]
+            self.product_code = kwargs["product_code"]
+            return super().create_checkout_session(**kwargs)
+
+    provider = RecordingProvider()
+    service = BillingService(provider)
     payload = TenantBusinessConversion(legal_name="Separate company", cnpj="11.222.333/0001-81")
     if branch:
-        with pytest.raises(WorkflowError, match="active Team subscription"):
+        with pytest.raises(WorkflowError, match="active Professional or Team subscription"):
             review.request_review(tenant_id, payload, subject, branch=True)
         with factory.begin() as db:
-            db.scalar(select(BillingAccountEntity)).current_product_code = "rubrica_team"
+            db.scalar(select(BillingAccountEntity)).current_product_code = branch_plan
     requested = review.request_review(
         tenant_id, payload, subject, branch=branch,
     )
@@ -542,6 +552,10 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
     review.record_decision(requested.id, "approved", "operator")
     checkout = service.create_checkout(tenant_id, subject, "rubrica_team", **checkout_options)
     service.create_checkout(tenant_id, subject, "rubrica_team", **checkout_options)
+    assert provider.product_code == product
+    assert provider.price_id == {
+        None: "price_test", "rubrica_team": "price_test_branch", "rubrica_intermediate": "price_professional_branch",
+    }[branch_plan]
 
     with factory.begin() as db:
         destination_id = db.get(review.BusinessUpgradeReviewEntity, requested.id).business_tenant_id
@@ -550,7 +564,7 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
         account = db.scalar(select(BillingAccountEntity).where(BillingAccountEntity.tenant_id == destination_id))
         BillingService._apply_event(db, "checkout.session.completed", {
             "id": "cs_test", "customer": account.provider_customer_id, "subscription": "sub_test",
-            "metadata": {"product_code": "rubrica_team"},
+            "metadata": {"product_code": product},
         }, destination_id)
         assert destination.status == "pending_billing"
         assert destination.parent_workspace_id == (tenant_id if branch else None)
@@ -575,14 +589,14 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
         assert review.list_branch_reviews(tenant_id, subject)[0].member_count == 1
         assert [member.auth_user_id for member in module.tenant_service.list_members(destination_id, subject)] == [invite.email]
         assert invite.email not in {member.auth_user_id for member in module.tenant_service.list_members(tenant_id, subject)}
-        assert module.tenant_service.team(destination_id, subject).member_limit == 10
+        assert module.tenant_service.team(destination_id, subject).member_limit == (3 if product == "rubrica_intermediate" else 10)
         assert destination_id not in {item.id for item in module.tenant_service.list_for("member1@example.local")}
     workspaces = module.tenant_service.list_for(subject)
     assert {item.id for item in workspaces} == {tenant_id, destination_id}
     assert {item.id for item in workspaces if item.workspace_selectable} == {tenant_id, destination_id}
     with factory() as db:
         assert db.get(TenantEntity, tenant_id).kind == ("business" if branch else "personal")
-        assert db.scalar(select(BillingAccountEntity).where(BillingAccountEntity.tenant_id == tenant_id)).current_product_code == ("rubrica_team" if branch else "rubrica_base")
+        assert db.scalar(select(BillingAccountEntity).where(BillingAccountEntity.tenant_id == tenant_id)).current_product_code == (branch_plan or "rubrica_base")
 
 
 def test_offboarding_revokes_seat_links_and_readmission_can_reset_history(team_db, monkeypatch):
@@ -960,3 +974,114 @@ def test_identity_provider_failure_creates_no_personal_workspace(team_db, monkey
         module.tenant_service.create_personal_after_suspension(TenantCreate(name="Legacy"), subject, None)
     assert denied.value.status_code == 503
     assert module.tenant_service.list_for(subject) == []
+
+
+@pytest.mark.parametrize(
+    ("seats", "documents", "upgrade", "expected"),
+    [(7, 0, False, (10, 80, "rubrica_intermediate")),
+     (0, 20, False, (3, 100, "rubrica_intermediate")),
+     (1, 20, False, (4, 100, "rubrica_intermediate")),
+     (0, 0, True, (17, 220, "rubrica_team"))],
+)
+def test_capacity_changes_apply_once_after_matching_paid_invoice(
+    team_db, monkeypatch, seats, documents, upgrade, expected,
+):
+    import stripe
+
+    from core_api.infrastructure.settings import settings
+    from core_api.modules.billing import billing_service as billing_module
+    from core_api.modules.billing import capacity_service as capacity
+    from core_api.modules.billing.billing_entity import BillingPaymentEntity
+    from core_api.modules.billing.billing_schema import BillingCapacityQuoteCreate
+    from core_api.modules.billing.billing_service import BillingService
+
+    factory, tenant_id, _ = team_db
+    BillingPaymentEntity.__table__.create(factory.kw["bind"], checkfirst=True)
+    monkeypatch.setattr(capacity, "SessionLocal", factory)
+    monkeypatch.setattr(billing_module, "SessionLocal", factory)
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", "sk_test_fixture")
+    prices = {"price_professional": 6990, "price_team": 14990, "price_seat": 1490, "price_document": 30}
+    for key, price_id in (
+        ("PROFESSIONAL", "price_professional"), ("TEAM", "price_team"),
+        ("SEAT", "price_seat"), ("DOCUMENT_PACK", "price_document"),
+    ):
+        monkeypatch.setattr(settings, f"STRIPE_PRICE_{key}_MONTHLY_BRL", price_id)
+
+    def price(price_id):
+        return {
+            "id": price_id, "currency": "brl", "unit_amount": prices[price_id], "active": True,
+            "recurring": {"interval": "month", "interval_count": 1},
+        }
+
+    def item(identifier, price_id, quantity):
+        return {"id": identifier, "price": price(price_id), "quantity": quantity}
+
+    with factory.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        account.provider = "stripe"
+        account.provider_subscription_id = "sub_capacity"
+        account.provider_customer_id = "cus_capacity"
+        account.current_product_code = "rubrica_intermediate"
+        account.contracted_seats = 10 if upgrade else 3
+
+    starting_items = [item("si_base", "price_professional", 1)]
+    if upgrade:
+        starting_items.append(item("si_seats", "price_seat", 7))
+    snapshot = {
+        "id": "sub_capacity", "currency": "brl", "status": "active", "collection_method": "charge_automatically",
+        "items": {"data": starting_items}, "latest_invoice": {"id": "in_base", "status": "paid"},
+    }
+    monkeypatch.setattr(stripe.Subscription, "retrieve", lambda *args, **kwargs: stripe.StripeObject.construct_from(snapshot, "fixture"))
+    monkeypatch.setattr(capacity.StripeBillingProvider, "catalog_price", lambda self, price_id: price(price_id))
+    monkeypatch.setattr(stripe.Invoice, "create_preview", lambda **kwargs: {"lines": {"data": [
+        {"amount": 500, "parent": {"subscription_item_details": {"proration": True}}},
+        {"amount": 6990, "parent": {"subscription_item_details": {"proration": False}}},
+    ]}})
+    changes = []
+
+    def modify(subscription_id, **kwargs):
+        changes.append((subscription_id, kwargs))
+        assert kwargs["payment_behavior"] == "pending_if_incomplete"
+        assert kwargs["proration_behavior"] == "always_invoice"
+        target = {entry["id"]: entry for entry in starting_items}
+        for change in kwargs["items"]:
+            key = change.get("id") or "si_" + change["price"]
+            existing = target.get(key)
+            price_id = change.get("price") or existing["price"]["id"]
+            target[key] = item(key, price_id, change["quantity"])
+        snapshot["pending_update"] = {"subscription_items": list(target.values())}
+        snapshot["latest_invoice"] = {
+            "id": "in_capacity", "status": "open", "billing_reason": "subscription_update",
+            "hosted_invoice_url": "https://invoice.stripe.com/example",
+        }
+        return stripe.StripeObject.construct_from(snapshot, "fixture")
+
+    monkeypatch.setattr(stripe.Subscription, "modify", modify)
+    subject = "member0@example.local"
+    request = BillingCapacityQuoteCreate(seats=seats, documents=documents, upgrade_to_team=upgrade)
+    quote = capacity.quote_capacity(tenant_id, subject, request)
+    assert (quote.contracted_seats, quote.documents_limit, quote.estimated_proration_minor) == (*expected[:2], 500)
+    if seats == 7:
+        assert quote.team_alternative_subtotal_minor == 14990
+    assert not changes
+    with pytest.raises(WorkflowError, match="Invalid capacity quote"):
+        capacity.confirm_capacity(uuid4(), subject, quote.token)
+    assert not changes
+    result = capacity.confirm_capacity(tenant_id, subject, quote.token)
+    assert result.status == "pending_payment" and result.invoice_url
+    assert capacity.confirm_capacity(tenant_id, subject, quote.token).status == "pending_payment"
+    assert len(changes) == 1
+    with factory.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        assert account.contracted_seats == (10 if upgrade else 3)
+        assert account.extra_documents == 0
+        invoice = {
+            "id": "in_capacity", "customer": "cus_capacity", "subscription": "sub_capacity",
+            "status": "paid", "billing_reason": "subscription_update", "amount_paid": 500, "currency": "brl",
+        }
+        service = BillingService()
+        assert service._apply_event(db, "invoice.payment_succeeded", invoice | {"id": "in_unrelated"}, tenant_id) is False
+        assert account.extra_documents == 0 and account.pending_provider_invoice_id == "in_capacity"
+        assert service._apply_event(db, "invoice.payment_succeeded", invoice, tenant_id) is True
+        assert (account.contracted_seats, service._active_plan_file_limit(account), account.current_product_code) == expected
+        assert service._apply_event(db, "invoice.payment_succeeded", invoice, tenant_id) is False
