@@ -4885,3 +4885,69 @@ def test_personal_signature_keeps_issuer_out_of_pdf_stamp(extended_signing_round
     assert "CPF" in stamp_text
     assert "CNPJ" not in stamp_text
     assert "QA Issuing Enterprise" not in stamp_text
+
+
+@pytest.mark.parametrize("mode", [SignatureMode.SERPRO_TIMESTAMP, SignatureMode.SERPROID])
+def test_personal_downgrade_freezes_unavailable_draft_modes_until_corrected(storage_workspaces, mode):
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration, StampCustomization
+
+    case = storage_workspaces
+    with SessionLocal.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+        account.current_product_code = "rubrica_base"
+        _qa_membership(db, case.tenant_id, case.member).status = "suspended"
+
+    document = case.workflow.create_document(case.payload, case.pdf)
+    request = _qa_create_signature_request(case, document)
+    signer = case.workflow.add_signer(request.id, SignerCreate(name="QA", email=case.owner), case.owner)
+    case.workflow.update_signer_signature_mode(request.id, signer.id, case.owner, mode)
+    with SessionLocal.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=case.tenant_id))
+        account.status = "not_configured"
+        account.current_product_code = None
+
+    capabilities = case.workflow.stamp_capabilities(request.id, case.owner)
+    assert capabilities.signature_modes == [SignatureMode.EVIDENCE]
+    assert not capabilities.placement and not capabilities.branding
+    with pytest.raises(WorkflowError, match="plan does not include"):
+        case.workflow.open_request(request.id, case.owner)
+    with pytest.raises(WorkflowError) as denied:
+        case.workflow.save_stamp_configuration(
+            request.id, case.owner,
+            StampConfiguration(signer_customizations={signer.id: StampCustomization(primary_color="#550011")}),
+        )
+    assert denied.value.status_code == 403
+    assert case.workflow.get_request(request.id, case.owner).status == RequestStatus.DRAFT
+    assert case.workflow.list_signers(request.id, case.owner)[0].signature_mode == mode
+    assert case.workflow.update_signer_signature_mode(
+        request.id, signer.id, case.owner, SignatureMode.EVIDENCE,
+    ).signature_mode == SignatureMode.EVIDENCE
+
+
+def test_batch_stamp_configuration_rejects_evidence_mode_override(configured_stamp_draft):
+    from pydantic import ValidationError
+
+    from core_api.modules.signature_request.workflow_schema import StampConfiguration
+
+    draft = configured_stamp_draft
+    case = draft.case
+    request = case.request.id
+    first = draft.first.id
+    case.as_user(
+        case.owner, case.workflow.update_signer_signature_mode,
+        request, first, case.owner, SignatureMode.SERPRO_TIMESTAMP,
+    )
+    with pytest.raises(ValidationError, match="serpro_timestamp.*serproid"):
+        StampConfiguration(
+            placements=[draft.position],
+            signer_signature_modes={first: SignatureMode.EVIDENCE},
+        )
+    unchanged = case.as_user(case.owner, case.workflow.stamp_configuration, request, case.owner)
+    assert unchanged.signer_signature_modes[first] == SignatureMode.SERPRO_TIMESTAMP
+    assert unchanged.placements == draft.saved.placements
+    assert unchanged.signer_customizations == draft.saved.signer_customizations
+    allowed = case.as_user(
+        case.owner, case.workflow.update_signer_signature_mode,
+        request, first, case.owner, SignatureMode.EVIDENCE,
+    )
+    assert allowed.signature_mode == SignatureMode.EVIDENCE
