@@ -112,7 +112,7 @@ def _pdf(tenant_id, owner_key, users, title, *, days=0, open_request=False):
             ))
 
 
-def seed_scenarios(users: dict[str, UUID]) -> None:
+def seed_scenarios(users: dict[str, UUID]) -> tuple[UUID, ...]:
     if require_test_environment() != "staging":
         raise RuntimeError("Workspace scenario fixtures are exclusive to staging")
 
@@ -198,6 +198,7 @@ def seed_scenarios(users: dict[str, UUID]) -> None:
                     cnpj_lookup=lookup, cnpj_masked=masked, status=status,
                 ))
         ids = [tenant.id for tenant in (workspace_a, workspace_b, history, closing, export, expired, access, membership)]
+        headquarters_id = headquarters.id
 
     a_id, b_id, history_id, closing_id, export_id, expired_id, access_id, membership_id = ids
     # All uploads use the normal storage and encryption paths. No Stripe or Resend calls.
@@ -226,3 +227,4 @@ def seed_scenarios(users: dict[str, UUID]) -> None:
             if tenant.workspace_closed_at is None:
                 tenant.workspace_closed_at = DateTimeService.utc_now() - timedelta(days=days)
                 tenant.closure_requested_at = tenant.workspace_closed_at
+    return (headquarters_id, a_id, b_id, history_id, closing_id, access_id, membership_id)

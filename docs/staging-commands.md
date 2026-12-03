@@ -21,7 +21,7 @@ Execute na raiz do backend. Use `make staging-help` para consultar esta referên
 ## Banco e contas de teste
 
 - `make staging-migrate` — aplica as migrações nos bancos de staging.
-- `make staging-seed` — aplica as migrações e cria ou atualiza as contas de teste.
+- `make staging-seed` — aplica as migrações e cria ou atualiza as contas de teste. Com `BILLING_PROVIDER=stripe`, vincula os workspaces pagos do seed a assinaturas mensais do Stripe em modo de teste.
 - `make staging-check-users` — lista todas as contas do Auth, incluindo inativas, e o total em uma consulta somente leitura.
 - `make staging-reset-db` — para a aplicação e apaga somente o volume PostgreSQL de staging.
 - `make staging-reset-db-seed` — valida staging, apaga o PostgreSQL e executa o bootstrap completo.

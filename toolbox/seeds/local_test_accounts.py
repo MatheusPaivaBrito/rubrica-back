@@ -172,20 +172,23 @@ def _set_plan(account: BillingAccountEntity, product: str) -> None:
     account.current_period_ends_at = DateTimeService.utc_now() + timedelta(days=30)
 
 
-def _essential_plan(users: dict[str, UUID]) -> None:
+def _essential_plan(users: dict[str, UUID]) -> UUID:
     with CoreSessionLocal.begin() as database:
         account = database.scalar(
             select(BillingAccountEntity)
+            .join(TenantEntity, TenantEntity.id == BillingAccountEntity.tenant_id)
             .join(TenantMemberEntity, TenantMemberEntity.tenant_id == BillingAccountEntity.tenant_id)
             .where(TenantMemberEntity.auth_user_uuid == users["local.essencial@example.local"],
-                   TenantMemberEntity.role == "admin")
+                   TenantMemberEntity.role == "admin", TenantMemberEntity.deleted_at.is_(None),
+                   TenantEntity.kind == "personal", TenantEntity.deleted_at.is_(None))
         )
         # Only initialize once: rerunning the seed must preserve downgrade tests.
         if account.status == "not_configured" and account.provider is None:
             _set_plan(account, "rubrica_base")
+        return account.tenant_id
 
 
-def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, product: str) -> None:
+def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, product: str) -> UUID:
     encrypted, lookup, masked = protect_cnpj(cnpj)
     with CoreSessionLocal.begin() as database:
         tenant = database.scalar(
@@ -225,6 +228,7 @@ def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, pro
                     role="admin" if index == 0 else "member", status="active",
                     joined_at=DateTimeService.utc_now(),
                 ))
+        return tenant.id
 
 
 def _lifetime_tenant(users: dict[str, UUID]) -> None:
@@ -404,17 +408,21 @@ def main() -> None:
         accounts = (*accounts, *STAGING_ACCOUNTS, *STAGING_CHECKOUT_ACCOUNTS)
     users = _auth_users(password, accounts)
     _personal_tenants(users)
-    _essential_plan(users)
-    _business_tenant(users, PROFESSIONAL, "11.444.777/0001-61", "Empresa Local de Testes Ltda.", "rubrica_intermediate")
-    _business_tenant(users, TEAM, "11.222.333/0001-81", "Equipe Local de Testes Ltda.", "rubrica_team")
+    paid_workspaces = (
+        _essential_plan(users),
+        _business_tenant(users, PROFESSIONAL, "11.444.777/0001-61", "Empresa Local de Testes Ltda.", "rubrica_intermediate"),
+        _business_tenant(users, TEAM, "11.222.333/0001-81", "Equipe Local de Testes Ltda.", "rubrica_team"),
+    )
     _lifetime_tenant(users)
     _archive_empty_legacy_personal_tenants(users)
     _expired_signature_request_fixture()
     if environment == "staging":
         from toolbox.seeds.staging_workspace_scenarios import seed_scenarios
+        from toolbox.seeds.staging_stripe import seed_stripe_subscriptions
 
-        seed_scenarios(users)
+        scenario_workspaces = seed_scenarios(users)
         _personal_tenants(users, STAGING_CHECKOUT_ACCOUNTS)
+        seed_stripe_subscriptions((*paid_workspaces, *scenario_workspaces))
     print(
         f"[ok] {len(accounts)} {environment} test accounts are ready "
         "(free, essential, professional 3, team 6, lifetime 3)"

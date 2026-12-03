@@ -1,0 +1,167 @@
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import stripe
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+
+from core_api.modules.billing.billing_entity import BillingAccountEntity, BillingPaymentEntity
+from core_api.modules.billing.plan_catalog import ESSENTIAL, PROFESSIONAL, TEAM
+from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity, TenantSeatRosterEntity
+from toolbox.seeds import staging_stripe as seed
+
+
+@pytest.fixture
+def stripe_fixture(monkeypatch):
+    engine = create_engine("sqlite://")
+    for entity in (TenantEntity, TenantMemberEntity, TenantSeatRosterEntity, BillingAccountEntity, BillingPaymentEntity):
+        entity.__table__.create(engine)
+    session = sessionmaker(engine)
+    monkeypatch.setattr(seed, "SessionLocal", session)
+    monkeypatch.setattr(seed.settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(seed.settings, "BILLING_PROVIDER", "stripe")
+    monkeypatch.setattr(seed.settings, "STRIPE_SECRET_KEY", "sk_test_fixture")
+    monkeypatch.setenv("ALLOW_STAGING_TEST_SEED", "1")
+    for plan in ("ESSENTIAL", "PROFESSIONAL", "TEAM", "PROFESSIONAL_BRANCH", "TEAM_BRANCH"):
+        monkeypatch.setattr(seed.settings, f"STRIPE_PRICE_{plan}_MONTHLY_BRL", f"price_{plan.lower()}")
+
+    class FakeStripe:
+        customer = None
+        subscription = None
+        paid = True
+        customer_creates = 0
+        subscription_creates = 0
+        requested_price = None
+
+        def __init__(self):
+            self.v1 = SimpleNamespace(
+                customers=SimpleNamespace(list=self.list_customers, create=self.create_customer),
+                subscriptions=SimpleNamespace(list=self.list_subscriptions, create=self.create_subscription),
+                prices=SimpleNamespace(retrieve=self.get_price),
+            )
+
+        @staticmethod
+        def get_price(price_id):
+            return {
+                "id": price_id, "active": True, "livemode": False, "currency": "brl",
+                "unit_amount": 6990, "recurring": {"interval": "month", "interval_count": 1},
+            }
+
+        def list_customers(self, params):
+            assert params["email"].endswith("@rubrica.invalid")
+            return SimpleNamespace(data=[self.customer] if self.customer else [])
+
+        def create_customer(self, params, *, options):
+            assert params["source"] == "tok_visa"
+            assert "staging-seed-customer" in options["idempotency_key"]
+            self.customer_creates += 1
+            self.customer = stripe.StripeObject.construct_from({
+                "id": "cus_fixture", "livemode": False, **params,
+            }, "fixture")
+            return self.customer
+
+        def list_subscriptions(self, params):
+            assert params["status"] == "all"
+            return SimpleNamespace(data=[self.subscription] if self.subscription else [])
+
+        def create_subscription(self, params, *, options):
+            assert params["payment_behavior"] == "error_if_incomplete"
+            assert "staging-seed-subscription" in options["idempotency_key"]
+            self.subscription_creates += 1
+            self.requested_price = params["items"][0]["price"]
+            self.subscription = stripe.StripeObject.construct_from({
+                "id": "sub_fixture", "customer": params["customer"], "status": "active", "livemode": False,
+                "metadata": params["metadata"], "current_period_start": 1800000000, "current_period_end": 1802678400,
+                "items": {"data": [{"price": self.get_price(self.requested_price), "quantity": 1}]},
+                "latest_invoice": {
+                    "id": "in_fixture", "customer": params["customer"], "subscription": "sub_fixture",
+                    "currency": "brl", "status": "paid" if self.paid else "open",
+                    "livemode": False, "billing_reason": "subscription_create", "amount_paid": 6990,
+                },
+            }, "fixture")
+            return self.subscription
+
+    client = FakeStripe()
+    monkeypatch.setattr(seed.stripe, "StripeClient", lambda *_args, **_kwargs: client)
+
+    def workspace(plan, *, branch=False, provider="fake", lifetime=False, closed=False):
+        with session.begin() as db:
+            parent = TenantEntity(slug=uuid4().hex, name="HQ") if branch else None
+            if parent:
+                db.add(parent)
+                db.flush()
+            tenant = TenantEntity(
+                slug=uuid4().hex, name="Fixture", kind="personal" if plan == ESSENTIAL else "business",
+                currency="BRL", parent_workspace_id=parent.id if parent else None,
+                workspace_closed_at=seed.BillingService._timestamp(1800000000) if closed else None,
+            )
+            db.add(tenant)
+            db.flush()
+            db.add(BillingAccountEntity(
+                tenant_id=tenant.id, status="active", provider=provider, current_product_code=plan,
+                complimentary_lifetime=lifetime,
+            ))
+            return tenant.id
+
+    try:
+        yield session, client, workspace
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("plan", "branch", "price", "seats"), [
+    (ESSENTIAL, False, "price_essential", 1),
+    (PROFESSIONAL, False, "price_professional", 3),
+    (TEAM, False, "price_team", 10),
+    (PROFESSIONAL, True, "price_professional_branch", 3),
+    (TEAM, True, "price_team_branch", 10),
+])
+def test_seed_links_active_monthly_plan_once(stripe_fixture, plan, branch, price, seats):
+    session, client, workspace = stripe_fixture
+    tenant_id = workspace(plan, branch=branch)
+    seed.seed_stripe_subscriptions((tenant_id, tenant_id))
+    seed.seed_stripe_subscriptions((tenant_id,))
+    assert (client.customer_creates, client.subscription_creates, client.requested_price) == (1, 1, price)
+    with session() as db:
+        account = db.scalar(select(BillingAccountEntity))
+        invoice = db.scalar(select(BillingPaymentEntity))
+        assert (account.provider, account.status, account.provider_subscription_id) == ("stripe", "active", "sub_fixture")
+        assert account.current_period_ends_at is not None
+        assert (account.current_product_code, account.contracted_seats) == (plan, seats)
+        assert (invoice.status, invoice.amount_paid_minor) == ("paid", 6990)
+
+
+def test_seed_recovers_existing_subscription_after_interrupted_link(stripe_fixture):
+    session, client, workspace = stripe_fixture
+    tenant_id = workspace(TEAM)
+    client.paid = False
+    with pytest.raises(RuntimeError, match="paid Stripe test subscription"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+    with session() as db:
+        account = db.scalar(select(BillingAccountEntity))
+        assert account.provider == "fake" and account.provider_subscription_id is None
+        assert db.scalar(select(BillingPaymentEntity)) is None
+    client.subscription.latest_invoice.status = "paid"
+    seed.seed_stripe_subscriptions((tenant_id,))
+    assert (client.customer_creates, client.subscription_creates) == (1, 1)
+    with session() as db:
+        assert db.scalar(select(BillingAccountEntity)).provider == "stripe"
+
+
+def test_seed_skips_unpaid_fixtures_and_existing_stripe_accounts(stripe_fixture):
+    _, client, workspace = stripe_fixture
+    ids = (workspace(None), workspace(TEAM, lifetime=True), workspace(TEAM, closed=True), workspace(TEAM, provider="stripe"))
+    seed.seed_stripe_subscriptions(ids)
+    assert (client.customer_creates, client.subscription_creates) == (0, 0)
+
+
+def test_seed_rejects_live_key_and_has_no_effect_with_fake_provider(stripe_fixture, monkeypatch):
+    _, client, workspace = stripe_fixture
+    tenant_id = workspace(TEAM)
+    monkeypatch.setattr(seed.settings, "STRIPE_SECRET_KEY", "sk_live_fixture")
+    with pytest.raises(RuntimeError, match="Stripe test key"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+    monkeypatch.setattr(seed.settings, "BILLING_PROVIDER", "fake")
+    seed.seed_stripe_subscriptions((tenant_id,))
+    assert (client.customer_creates, client.subscription_creates) == (0, 0)
