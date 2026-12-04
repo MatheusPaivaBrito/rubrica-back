@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 import stripe
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import sessionmaker
 
 from core_api.modules.billing.billing_entity import BillingAccountEntity, BillingPaymentEntity
@@ -85,14 +85,14 @@ def stripe_fixture(monkeypatch):
     client = FakeStripe()
     monkeypatch.setattr(seed.stripe, "StripeClient", lambda *_args, **_kwargs: client)
 
-    def workspace(plan, *, branch=False, provider="fake", lifetime=False, closed=False):
+    def workspace(plan, *, branch=False, provider="fake", lifetime=False, closed=False, workspace_id=None):
         with session.begin() as db:
             parent = TenantEntity(slug=uuid4().hex, name="HQ") if branch else None
             if parent:
                 db.add(parent)
                 db.flush()
             tenant = TenantEntity(
-                slug=uuid4().hex, name="Fixture", kind="personal" if plan == ESSENTIAL else "business",
+                id=workspace_id, slug=uuid4().hex, name="Fixture", kind="personal" if plan == ESSENTIAL else "business",
                 currency="BRL", parent_workspace_id=parent.id if parent else None,
                 workspace_closed_at=seed.BillingService._timestamp(1800000000) if closed else None,
             )
@@ -209,3 +209,20 @@ def test_seed_rejects_unavailable_monthly_catalog_before_creating_customer(strip
         seed.seed_stripe_subscriptions((tenant_id,))
 
     assert (client.customer_creates, client.subscription_creates) == (0, 0)
+
+
+def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreated(stripe_fixture):
+    session, client, workspace = stripe_fixture
+    original_id = workspace(TEAM, branch=True)
+    seed.seed_stripe_subscriptions((original_id,))
+
+    with session.begin() as db:
+        for entity in (BillingPaymentEntity, BillingAccountEntity, TenantEntity):
+            db.execute(delete(entity))
+
+    rebuilt_id = workspace(TEAM, branch=True, workspace_id=original_id)
+    seed.seed_stripe_subscriptions((rebuilt_id,))
+    assert (client.customer_creates, client.subscription_creates) == (1, 1)
+    with session() as db:
+        account = db.scalar(select(BillingAccountEntity))
+        assert (account.provider_customer_id, account.provider_subscription_id) == ("cus_fixture", "sub_fixture")

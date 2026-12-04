@@ -42,6 +42,7 @@ DEV_SEED = $(DEV_COMPOSE) -f compose/services/seed.yml
 PRODUCTION_MAINTENANCE = $(PRODUCTION_COMPOSE) -f compose/services/alembic.yml -f compose/services/alembic-production.yml
 STAGING_MAINTENANCE = $(STAGING_COMPOSE) -f compose/services/alembic.yml -f compose/services/alembic-production.yml
 STAGING_SEED = $(STAGING_COMPOSE) -f compose/services/alembic.yml -f compose/services/seed-staging.yml
+STAGING_SEED_WORKSPACE_IDS := .artifacts/staging-seed-workspaces.json
 STAGING_TOOLS_IMAGE ?= rubrica-staging-tools:local
 STAGING_TOOLS = docker run --rm -i --volume "$(CURDIR):/app" --workdir /app $(STAGING_TOOLS_IMAGE)
 PRODUCTION_SECRETS_DIR ?= /etc/rubrica/secrets
@@ -192,6 +193,20 @@ staging-reset-db:
 		$(ISOLATED_DOCKER) volume rm "$$volume"
 
 staging-reset-db-seed: staging-ensure
+	@set -eu; \
+		umask 077; \
+		ids="$(STAGING_SEED_WORKSPACE_IDS)"; \
+		if [ ! -s "$$ids" ]; then \
+			mkdir -p .artifacts; \
+			temp="$$(mktemp .artifacts/staging-seed-workspaces.XXXXXX)"; \
+			trap 'rm -f -- "$$temp"' EXIT; \
+			$(STAGING_COMPOSE) up -d --wait postgres; \
+			$(STAGING_SEED) build seed; \
+			$(STAGING_SEED) run --rm --no-deps -T seed \
+				python -m toolbox.seeds.local_test_accounts --capture-workspace-ids > "$$temp"; \
+			python3 -c 'import json, sys, uuid; [uuid.UUID(value) for value in json.load(sys.stdin).values()]' < "$$temp"; \
+			mv -- "$$temp" "$$ids"; \
+		fi
 	$(MAKE) --no-print-directory staging-reset-db
 	$(MAKE) --no-print-directory staging-bootstrap
 
@@ -238,7 +253,13 @@ staging-migrate: staging-ensure
 	$(STAGING_MAINTENANCE) run --rm --build alembic python toolbox/database/migrate.py all
 
 staging-seed: staging-migrate
-	$(STAGING_SEED) run --rm --build seed
+	@set -eu; \
+		ids="$(STAGING_SEED_WORKSPACE_IDS)"; \
+		if [ -s "$$ids" ]; then \
+			$(STAGING_SEED) run --rm --build -e "STAGING_SEED_WORKSPACE_IDS=$$(cat "$$ids")" seed; \
+		else \
+			$(STAGING_SEED) run --rm --build seed; \
+		fi
 
 staging-smoke: staging-ensure
 	$(STAGING_COMPOSE) ps --status running
@@ -295,6 +316,7 @@ staging-clone-r2-documents: staging-ensure
 staging-bootstrap: staging-seed
 	$(MAKE) --no-print-directory staging-up STAGING_ENV_FILE=$(STAGING_ENV_FILE)
 	$(MAKE) --no-print-directory staging-smoke STAGING_ENV_FILE=$(STAGING_ENV_FILE)
+	@rm -f -- "$(STAGING_SEED_WORKSPACE_IDS)"
 
 test:
 	PYTHONPATH=$(TEST_PYTHONPATH) $(TEST_ENV) poetry run pytest

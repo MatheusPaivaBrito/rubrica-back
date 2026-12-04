@@ -24,7 +24,7 @@ Execute na raiz do backend. Use `make staging-help` para consultar esta referên
 - `make staging-seed` — aplica as migrações e cria ou atualiza as contas de teste. Com `BILLING_PROVIDER=stripe`, vincula os workspaces pagos do seed a assinaturas mensais do Stripe em modo de teste.
 - `make staging-check-users` — lista todas as contas do Auth, incluindo inativas, e o total em uma consulta somente leitura.
 - `make staging-reset-db` — para a aplicação e apaga somente o volume PostgreSQL de staging.
-- `make staging-reset-db-seed` — valida staging, apaga o PostgreSQL e executa o bootstrap completo.
+- `make staging-reset-db-seed` — valida staging, guarda os UUIDs das fixtures Stripe, apaga o PostgreSQL e executa o bootstrap completo. Com `BILLING_PROVIDER=stripe`, o seed usa esses UUIDs para reencontrar os clientes e as assinaturas de teste. Se o bootstrap falhar após o reset, corrija a causa e rode `make staging-bootstrap` para retomar com os UUIDs guardados.
 
 Os resets apagam as contas e dados existentes no PostgreSQL de staging. Redis, R2 e os demais volumes são preservados.
 

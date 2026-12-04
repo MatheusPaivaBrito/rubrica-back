@@ -1,5 +1,6 @@
 """Create development/staging fixtures without resetting existing scenarios."""
 
+import json
 import os
 from hashlib import sha256
 from io import BytesIO
@@ -40,6 +41,49 @@ from toolbox.seeds.local_accounts_catalog import (
     STAGING_CHECKOUT_MARKETS,
     TEAM,
 )
+
+
+PAID_BUSINESSES = (
+    (PROFESSIONAL, "11.444.777/0001-61", "Empresa Local de Testes Ltda.", "rubrica_intermediate"),
+    (TEAM, "11.222.333/0001-81", "Equipe Local de Testes Ltda.", "rubrica_team"),
+)
+ESSENTIAL_EMAIL = "local.essencial@example.local"
+
+
+def _stripe_workspace_ids() -> dict[str, str]:
+    """Capture fixture UUIDs used by the Stripe customer lookup before a reset."""
+    if require_test_environment() != "staging":
+        raise RuntimeError("Only staging fixture IDs can be captured.")
+    from core_api.infrastructure.settings import settings
+
+    if settings.BILLING_PROVIDER != "stripe":
+        return {}
+    from toolbox.seeds.staging_stripe import _stripe_test_client
+
+    _stripe_test_client()
+    ids = {}
+    with CoreSessionLocal() as db:
+        essential = db.scalars(select(TenantEntity.id).join(TenantMemberEntity).where(
+            TenantEntity.kind == "personal", TenantEntity.deleted_at.is_(None),
+            TenantMemberEntity.auth_user_id == ESSENTIAL_EMAIL, TenantMemberEntity.role == "admin",
+            TenantMemberEntity.deleted_at.is_(None),
+        )).one_or_none()
+        if essential:
+            ids[ESSENTIAL_EMAIL] = str(essential)
+        for _, cnpj, _, _ in PAID_BUSINESSES:
+            _, lookup, _ = protect_cnpj(cnpj)
+            tenant_id = db.scalar(select(TenantEntity.id).where(
+                TenantEntity.registration_lookup_hmac == lookup,
+                TenantEntity.registration_verification_status == "development_fixture",
+            ))
+            if tenant_id:
+                ids[cnpj] = str(tenant_id)
+        for slug, tenant_id in db.execute(select(TenantEntity.slug, TenantEntity.id).where(
+            TenantEntity.registration_source == "staging_scenario",
+            TenantEntity.slug.startswith("staging-cenario-"),
+        )):
+            ids[slug] = str(tenant_id)
+    return ids
 
 
 def require_test_environment() -> str:
@@ -149,7 +193,7 @@ def _auth_users(password: str, accounts=ACCOUNTS) -> dict[str, UUID]:
     return result
 
 
-def _personal_tenants(users: dict[str, UUID], accounts=ACCOUNTS[:2]) -> None:
+def _personal_tenants(users: dict[str, UUID], accounts=ACCOUNTS[:2], *, workspace_ids: dict[str, UUID] | None = None) -> None:
     for email, name in accounts:
         country, _, locale = STAGING_CHECKOUT_MARKETS.get(email, ("BR", "BRL", "pt-BR"))
         tenant_service.provision_owner(
@@ -159,7 +203,8 @@ def _personal_tenants(users: dict[str, UUID], accounts=ACCOUNTS[:2]) -> None:
                 name=name,
                 default_locale=locale,
                 country_code=country,
-            )
+            ),
+            workspace_id=workspace_ids.get(email) if workspace_ids else None,
         )
 
 
@@ -188,7 +233,7 @@ def _essential_plan(users: dict[str, UUID]) -> UUID:
         return account.tenant_id
 
 
-def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, product: str) -> UUID:
+def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, product: str, *, workspace_id: UUID | None = None, staging: bool = False) -> UUID:
     encrypted, lookup, masked = protect_cnpj(cnpj)
     with CoreSessionLocal.begin() as database:
         tenant = database.scalar(
@@ -196,6 +241,7 @@ def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, pro
         )
         if tenant is None:
             tenant = TenantEntity(
+                id=workspace_id,
                 name=name, slug=_public_slug(), kind="business", legal_name=name,
                 registration_country="BR", registration_type="BR_CNPJ",
                 registration_value_encrypted=encrypted, registration_lookup_hmac=lookup,
@@ -227,11 +273,12 @@ def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, pro
                     tenant_id=tenant.id, auth_user_id=email, auth_user_uuid=users[email],
                     role="admin" if index == 0 else "member", status="active",
                     joined_at=DateTimeService.utc_now(),
+                    sign_company_only=not (staging and index == 1),
                 ))
         return tenant.id
 
 
-def _lifetime_tenant(users: dict[str, UUID]) -> None:
+def _lifetime_tenant(users: dict[str, UUID], *, staging: bool = False) -> None:
     cnpj = "45.723.174/0001-10"
     name = "Conta Vitalícia Local Ltda."
     encrypted, lookup, masked = protect_cnpj(cnpj)
@@ -262,6 +309,7 @@ def _lifetime_tenant(users: dict[str, UUID]) -> None:
                     tenant_id=tenant.id, auth_user_id=email, auth_user_uuid=users[email],
                     role="admin" if index == 0 else "member", status="active",
                     joined_at=DateTimeService.utc_now(),
+                    sign_company_only=not (staging and index == 1),
                 ))
         tenant_id = tenant.id
     change_lifetime_access(
@@ -407,20 +455,27 @@ def main() -> None:
     if environment == "staging":
         accounts = (*accounts, *STAGING_ACCOUNTS, *STAGING_CHECKOUT_ACCOUNTS)
     users = _auth_users(password, accounts)
-    _personal_tenants(users)
+    staging = environment == "staging"
+    workspace_ids = {
+        key: UUID(value) for key, value in json.loads(os.getenv("STAGING_SEED_WORKSPACE_IDS", "{}")).items()
+    } if staging else {}
+    _personal_tenants(users, ACCOUNTS if staging else ACCOUNTS[:2], workspace_ids=workspace_ids)
     paid_workspaces = (
         _essential_plan(users),
-        _business_tenant(users, PROFESSIONAL, "11.444.777/0001-61", "Empresa Local de Testes Ltda.", "rubrica_intermediate"),
-        _business_tenant(users, TEAM, "11.222.333/0001-81", "Equipe Local de Testes Ltda.", "rubrica_team"),
+        *(
+            _business_tenant(users, members, cnpj, name, plan, workspace_id=workspace_ids.get(cnpj), staging=staging)
+            for members, cnpj, name, plan in PAID_BUSINESSES
+        ),
     )
-    _lifetime_tenant(users)
-    _archive_empty_legacy_personal_tenants(users)
+    _lifetime_tenant(users, staging=staging)
+    if not staging:
+        _archive_empty_legacy_personal_tenants(users)
     _expired_signature_request_fixture()
     if environment == "staging":
         from toolbox.seeds.staging_workspace_scenarios import seed_scenarios
         from toolbox.seeds.staging_stripe import seed_stripe_subscriptions
 
-        scenario_workspaces = seed_scenarios(users)
+        scenario_workspaces = seed_scenarios(users, workspace_ids=workspace_ids)
         _personal_tenants(users, STAGING_CHECKOUT_ACCOUNTS)
         seed_stripe_subscriptions((*paid_workspaces, *scenario_workspaces))
     print(
@@ -432,4 +487,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if sys.argv[1:] == ["--capture-workspace-ids"]:
+        print(json.dumps(_stripe_workspace_ids()))
+    else:
+        main()

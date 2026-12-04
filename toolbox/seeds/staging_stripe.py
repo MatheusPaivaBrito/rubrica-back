@@ -22,11 +22,7 @@ def seed_stripe_subscriptions(workspaces: tuple[UUID, ...]) -> None:
         raise RuntimeError("Stripe fixture subscriptions are exclusive to the staging seed.")
     if settings.BILLING_PROVIDER != "stripe":
         return
-    key = settings.STRIPE_SECRET_KEY or ""
-    if not key.startswith(("sk_test_", "rk_test_")):
-        raise RuntimeError("The staging seed requires a Stripe test key.")
-
-    client = stripe.StripeClient(key, max_network_retries=2).v1
+    client = _stripe_test_client()
     for tenant_id in dict.fromkeys(workspaces):
         with SessionLocal.begin() as db:
             tenant = db.get(TenantEntity, tenant_id)
@@ -44,6 +40,13 @@ def seed_stripe_subscriptions(workspaces: tuple[UUID, ...]) -> None:
                 ) from None
             print(f"[ok] Monthly Stripe test subscription linked to {tenant.slug}.")
 
+
+def _stripe_test_client():
+    key = settings.STRIPE_SECRET_KEY or ""
+    if not key.startswith(("sk_test_", "rk_test_")):
+        raise RuntimeError("The staging seed requires a Stripe test key.")
+
+    return stripe.StripeClient(key, max_network_retries=2).v1
 
 def _eligible(tenant, account) -> bool:
     return bool(

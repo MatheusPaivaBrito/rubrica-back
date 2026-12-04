@@ -68,7 +68,7 @@ def billing_currency_for_country(country_code: str | None) -> str:
 
 
 class TenantService:
-    def provision_owner(self, payload: TenantProvision) -> TenantRead:
+    def provision_owner(self, payload: TenantProvision, *, workspace_id: UUID | None = None) -> TenantRead:
         owner = payload.owner_email.strip().lower()
         with SessionLocal.begin() as db:
             existing = db.execute(
@@ -95,6 +95,7 @@ class TenantService:
                 return self._read(existing[0], existing[1])
 
             tenant = TenantEntity(
+                id=workspace_id,
                 name=payload.name.strip(),
                 slug=_public_slug(),
                 status="active",

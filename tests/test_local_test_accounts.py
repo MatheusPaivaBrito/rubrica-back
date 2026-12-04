@@ -143,3 +143,56 @@ def test_staging_checkout_accounts_have_distinct_markets_and_are_safe_to_reseed(
         markets = set(db.execute(select(seed.TenantEntity.country_code, seed.TenantEntity.currency)))
         assert markets == {("BR", "BRL"), ("US", "USD"), ("PT", "EUR"), ("JP", "JPY")}
         assert db.scalar(select(func.count()).select_from(seed.TenantEntity)) == 4
+
+
+def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeypatch):
+    from uuid import UUID, uuid4
+
+    from auth_api.infrastructure.settings import settings as auth_settings
+    from core_api.infrastructure.settings import settings
+    from core_api.modules.signature_request.database_workflow_service import database_workflow_service
+
+    engine = create_engine("sqlite://")
+    session = sessionmaker(engine)
+    entities = (seed.TenantEntity, seed.TenantMemberEntity, seed.BillingAccountEntity)
+    for entity in entities:
+        entity.__table__.create(engine)
+    monkeypatch.setattr(seed, "CoreSessionLocal", session)
+    monkeypatch.setattr(tenant_module, "SessionLocal", session)
+    monkeypatch.setattr(auth_settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(settings, "BILLING_PROVIDER", "stripe")
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", "sk_test_fixture")
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("ALLOW_STAGING_TEST_SEED", "1")
+
+    def provision(ids):
+        users = {email: uuid4() for email, _ in seed.ACCOUNTS}
+        seed._personal_tenants(users, seed.ACCOUNTS, workspace_ids=ids)
+        essential = seed._essential_plan(users)
+        businesses = [
+            seed._business_tenant(users, accounts, cnpj, name, plan, workspace_id=ids.get(cnpj), staging=True)
+            for accounts, cnpj, name, plan in seed.PAID_BUSINESSES
+        ]
+        return users, (essential, *businesses)
+
+    _, original_ids = provision({})
+    captured = seed._stripe_workspace_ids()
+    assert set(captured.values()) == {str(value) for value in original_ids}
+    for entity in reversed(entities):
+        entity.__table__.drop(engine)
+    for entity in entities:
+        entity.__table__.create(engine)
+
+    users, rebuilt_ids = provision({key: UUID(value) for key, value in captured.items()})
+    assert rebuilt_ids == original_ids
+    with session() as db:
+        for members, tenant_id in zip((seed.PROFESSIONAL, seed.TEAM), rebuilt_ids[1:], strict=True):
+            for index, (email, _) in enumerate(members):
+                member = db.scalar(select(seed.TenantMemberEntity).where(
+                    seed.TenantMemberEntity.tenant_id == tenant_id,
+                    seed.TenantMemberEntity.auth_user_uuid == users[email],
+                ))
+                assert member.sign_company_only == (index != 1)
+                assert database_workflow_service._has_personal_workspace(db, users[email], email)
+    engine.dispose()
