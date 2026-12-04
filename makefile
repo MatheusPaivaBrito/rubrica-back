@@ -42,7 +42,7 @@ DEV_SEED = $(DEV_COMPOSE) -f compose/services/seed.yml
 PRODUCTION_MAINTENANCE = $(PRODUCTION_COMPOSE) -f compose/services/alembic.yml -f compose/services/alembic-production.yml
 STAGING_MAINTENANCE = $(STAGING_COMPOSE) -f compose/services/alembic.yml -f compose/services/alembic-production.yml
 STAGING_SEED = $(STAGING_COMPOSE) -f compose/services/alembic.yml -f compose/services/seed-staging.yml
-STAGING_SEED_WORKSPACE_IDS := .artifacts/staging-seed-workspaces.json
+STAGING_SEED_WORKSPACE_IDS := $(HOME)/.local/state/rubrica-staging/seed-workspaces.json
 STAGING_TOOLS_IMAGE ?= rubrica-staging-tools:local
 STAGING_TOOLS = docker run --rm -i --volume "$(CURDIR):/app" --workdir /app $(STAGING_TOOLS_IMAGE)
 PRODUCTION_SECRETS_DIR ?= /etc/rubrica/secrets
@@ -197,8 +197,8 @@ staging-reset-db-seed: staging-ensure
 		umask 077; \
 		ids="$(STAGING_SEED_WORKSPACE_IDS)"; \
 		if [ ! -s "$$ids" ]; then \
-			mkdir -p .artifacts; \
-			temp="$$(mktemp .artifacts/staging-seed-workspaces.XXXXXX)"; \
+			mkdir -p -- "$$(dirname -- "$$ids")"; \
+			temp="$$(mktemp "$$ids.XXXXXX")"; \
 			trap 'rm -f -- "$$temp"' EXIT; \
 			$(STAGING_COMPOSE) up -d --wait postgres; \
 			$(STAGING_SEED) build seed; \
