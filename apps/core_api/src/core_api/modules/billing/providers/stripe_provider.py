@@ -316,10 +316,12 @@ class StripeBillingProvider:
 
     @staticmethod
     def _priced_quantities(items) -> list[tuple[str, int]]:
-        return sorted(
-            (str((item.get("price") or {}).get("id") or ""), int(item.get("quantity") or 0))
-            for item in items
-        )
+        quantities = []
+        for item in items:
+            price = item.get("price")
+            price_id = price.get("id") if isinstance(price, Mapping) else price
+            quantities.append((str(price_id or ""), int(item.get("quantity") or 0)))
+        return sorted(quantities)
 
     def retrieve_customer_business_identity(
         self, customer_id: str

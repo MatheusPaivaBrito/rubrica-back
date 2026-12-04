@@ -1055,7 +1055,7 @@ def test_capacity_changes_apply_once_after_matching_paid_invoice(
         starting_items.append(item("si_seats", "price_seat", 7))
     snapshot = {
         "id": "sub_capacity", "currency": "brl", "status": "active", "collection_method": "charge_automatically",
-        "items": {"data": starting_items}, "latest_invoice": {"id": "in_base", "status": "paid"},
+        "items": {"data": starting_items}, "latest_invoice": {"id": "in_base", "status": "paid"}, "customer": "cus_capacity",
     }
     monkeypatch.setattr(stripe.Subscription, "retrieve", lambda *args, **kwargs: stripe.StripeObject.construct_from(snapshot, "fixture"))
     monkeypatch.setattr(capacity.StripeBillingProvider, "catalog_price", lambda self, price_id: price(price_id))
@@ -1078,6 +1078,7 @@ def test_capacity_changes_apply_once_after_matching_paid_invoice(
         snapshot["pending_update"] = {"subscription_items": list(target.values())}
         snapshot["latest_invoice"] = {
             "id": "in_capacity", "status": "open", "billing_reason": "subscription_update",
+            "subscription": "sub_capacity", "customer": "cus_capacity", "currency": "brl",
             "hosted_invoice_url": "https://invoice.stripe.com/example",
         }
         return stripe.StripeObject.construct_from(snapshot, "fixture")

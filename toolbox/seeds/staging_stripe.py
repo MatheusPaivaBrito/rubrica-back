@@ -109,6 +109,8 @@ def _link_subscription(db, client, tenant, account) -> None:
         or subscription_metadata.get("source") != SEED_SOURCE or subscription_metadata.get("tenant_id") != workspace
         or subscription.get("status") != "active" or not isinstance(invoice, Mapping) or invoice.get("livemode") is not False
         or invoice.get("status") != "paid" or BillingService._invoice_subscription_id(invoice) != subscription.id
+        or BillingService._stripe_id(invoice.get("customer")) != customer.id or invoice.get("currency") != currency.lower()
+        or type(invoice.get("amount_paid")) is not int or invoice["amount_paid"] <= 0
         or len(items) != 1 or items[0].get("quantity") != 1 or (items[0].get("price") or {}).get("id") != price_id
     ):
         raise RuntimeError(f"No matching paid Stripe test subscription was found for {tenant.slug}.")

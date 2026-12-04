@@ -165,3 +165,47 @@ def test_seed_rejects_live_key_and_has_no_effect_with_fake_provider(stripe_fixtu
     monkeypatch.setattr(seed.settings, "BILLING_PROVIDER", "fake")
     seed.seed_stripe_subscriptions((tenant_id,))
     assert (client.customer_creates, client.subscription_creates) == (0, 0)
+
+
+@pytest.mark.parametrize("invoice_change", [
+    pytest.param({"customer": "cus_another"}, id="another_customer"),
+    pytest.param({"currency": "usd"}, id="wrong_currency"),
+    pytest.param({"amount_paid": 0}, id="no_payment"),
+    pytest.param({"livemode": True}, id="live_invoice"),
+    pytest.param({"subscription": "sub_another"}, id="another_subscription"),
+])
+def test_seed_recovers_only_a_paid_invoice_for_the_same_test_customer(stripe_fixture, invoice_change):
+    session, client, workspace = stripe_fixture
+    tenant_id = workspace(PROFESSIONAL, branch=True)
+    client.paid = False
+    with pytest.raises(RuntimeError, match="paid Stripe test subscription"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+
+    client.subscription.latest_invoice.status = "paid"
+    for field, value in invoice_change.items():
+        client.subscription.latest_invoice[field] = value
+    with pytest.raises(RuntimeError, match="paid Stripe test subscription"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+
+    assert (client.customer_creates, client.subscription_creates) == (1, 1)
+    with session() as db:
+        account = db.scalar(select(BillingAccountEntity))
+        assert (account.provider, account.provider_subscription_id) == ("fake", None)
+        assert db.scalar(select(BillingPaymentEntity)) is None
+
+
+@pytest.mark.parametrize("catalog_change", [
+    pytest.param({"active": False}, id="archived_price"),
+    pytest.param({"livemode": True}, id="live_price"),
+    pytest.param({"currency": "eur"}, id="wrong_currency"),
+    pytest.param({"recurring": {"interval": "year", "interval_count": 1}}, id="annual_price"),
+])
+def test_seed_rejects_unavailable_monthly_catalog_before_creating_customer(stripe_fixture, catalog_change):
+    _, client, workspace = stripe_fixture
+    tenant_id = workspace(TEAM)
+    client.v1.prices.retrieve = lambda price_id: client.get_price(price_id) | catalog_change
+
+    with pytest.raises(RuntimeError, match="active monthly Stripe test price"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+
+    assert (client.customer_creates, client.subscription_creates) == (0, 0)

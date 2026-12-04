@@ -546,7 +546,8 @@ class BillingService:
         recurring = price.get("recurring") or {}
         if (
             price.get("active") is not True or price.get("currency") != currency.lower()
-            or price.get("unit_amount") != expected.unit_amount or recurring.get("interval") != "month"
+            or type(price.get("unit_amount")) is not int or price["unit_amount"] != expected.unit_amount
+            or recurring.get("interval") != "month"
             or recurring.get("interval_count") != 1
         ):
             raise WorkflowError("The monthly branch price changed. Review the updated price", 409)

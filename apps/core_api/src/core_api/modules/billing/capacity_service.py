@@ -467,6 +467,24 @@ def _confirm_reduction(account, sub, quote, token):
     return BillingCapacityChangeRead(status="scheduled")
 
 
+def _matches_capacity_invoice(subscription, previous_invoice, target, current_items):
+    invoice = _invoice(subscription)
+    if (
+        not invoice.get("id") or invoice["id"] == previous_invoice
+        or invoice.get("billing_reason") != "subscription_update"
+        or BillingService._invoice_subscription_id(invoice) != subscription.get("id")
+        or BillingService._stripe_id(invoice.get("customer")) != BillingService._stripe_id(subscription.get("customer"))
+        or invoice.get("currency") != subscription.get("currency")
+    ):
+        return False
+    pending = subscription.get("pending_update") or {}
+    if invoice.get("status") == "paid":
+        return not pending and current_items == target
+    return invoice.get("status") == "open" and StripeBillingProvider._priced_quantities(
+        pending.get("subscription_items") or [],
+    ) == target
+
+
 def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapacityChangeRead:
     quote = _read_quote(tenant_id, subject, token)
     with SessionLocal.begin() as database:
@@ -480,17 +498,10 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
         after = [tuple(item) for item in quote["after"]]
         grouped = _items(sub)
         subscription_items = StripeBillingProvider._priced_quantities(grouped.values())
-        pending = sub.get("pending_update") or {}
-        pending_items = StripeBillingProvider._priced_quantities(pending.get("subscription_items") or [])
-        matched = (
-            invoice.get("id") and invoice.get("id") != quote["invoice"]
-            and invoice.get("billing_reason") == "subscription_update"
-            and ((invoice.get("status") == "paid" and subscription_items == after)
-                 or (pending_items == after and invoice.get("status") == "open"))
-        )
+        matched = _matches_capacity_invoice(sub, quote["invoice"], after, subscription_items)
         zero_proration = (
             quote["proration"] == 0 and invoice.get("id") == quote["invoice"]
-            and subscription_items == after and not pending
+            and subscription_items == after and not sub.get("pending_update")
         )
         if not matched and not zero_proration:
             elapsed = DateTimeService.utc_now() - datetime.fromtimestamp(quote["date"], tz=UTC)
@@ -514,13 +525,16 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
                 )
             except stripe.StripeError as exc:
                 raise WorkflowError("The subscription change could not be confirmed", 502) from exc
+            if updated.get("id") != sub.id:
+                raise WorkflowError("Stripe did not confirm the quoted subscription change", 502)
             invoice = _invoice(updated)
+            updated_items = StripeBillingProvider._priced_quantities(_items(updated).values())
             zero_proration = (
                 quote["proration"] == 0 and invoice.get("id") == quote["invoice"] and not updated.get("pending_update")
-                and StripeBillingProvider._priced_quantities(_items(updated).values()) == after
+                and updated_items == after
             )
-            if not zero_proration and (not invoice.get("id") or invoice.get("id") == quote["invoice"]):
-                raise WorkflowError("Stripe did not return a new invoice", 502)
+            if not zero_proration and not _matches_capacity_invoice(updated, quote["invoice"], after, updated_items):
+                raise WorkflowError("Stripe did not confirm the quoted subscription change", 502)
 
         invoice_id = None if zero_proration else invoice["id"]
         if account.pending_provider_invoice_id not in (None, invoice_id):
