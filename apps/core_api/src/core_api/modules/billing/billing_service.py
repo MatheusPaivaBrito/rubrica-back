@@ -20,6 +20,7 @@ from core_api.modules.billing.billing_entity import (
 )
 from core_api.modules.billing.billing_schema import (
     BillingAccountRead,
+    BillingBranchPriceConfirmation,
     BillingPlanPriceRead,
     BillingCheckoutRead,
     BillingPortalRead,
@@ -433,11 +434,14 @@ class BillingService:
 
     def create_checkout(
         self, tenant_id: UUID, subject: str, product_code: str, billing_interval: str = "month",
-        *, branch_review_id: UUID | None = None,
+        *, branch_review_id: UUID | None = None, branch_price: BillingBranchPriceConfirmation | None = None,
     ) -> BillingCheckoutRead:
         try:
             if branch_review_id is not None:
-                return self._create_checkout(tenant_id, subject, product_code, billing_interval, branch_review_id=branch_review_id)
+                return self._create_checkout(
+                    tenant_id, subject, product_code, billing_interval,
+                    branch_review_id=branch_review_id, branch_price=branch_price,
+                )
             return self._create_checkout(tenant_id, subject, product_code, billing_interval)
         except WorkflowError as exc:
             if exc.status_code >= 500:
@@ -449,7 +453,7 @@ class BillingService:
 
     def _create_checkout(
         self, tenant_id: UUID, subject: str, product_code: str, billing_interval: str,
-        *, branch_review_id: UUID | None = None,
+        *, branch_review_id: UUID | None = None, branch_price: BillingBranchPriceConfirmation | None = None,
     ) -> BillingCheckoutRead:
         source_tenant_id = tenant_id
         product_code = self._normalize_product_code(product_code)
@@ -501,6 +505,8 @@ class BillingService:
                 if branch_review_id is None:
                     raise WorkflowError("Manage branch subscriptions from the parent workspace", 409)
                 price_id = self._price_for_branch(currency, product_code)
+                if branch_price is not None:
+                    self._verify_branch_checkout_price(price_id, currency, branch_price)
             else:
                 price_id = self._price_for_currency(currency, product_code, billing_interval)
             if tenant.status == "pending_billing":
@@ -528,6 +534,22 @@ class BillingService:
             except BillingProviderError as exc:
                 raise WorkflowError(str(exc), 502) from exc
             return BillingCheckoutRead(checkout_url=checkout.url)
+
+    @staticmethod
+    def _verify_branch_checkout_price(price_id: str, currency: str, expected: BillingBranchPriceConfirmation) -> None:
+        if expected.currency != currency:
+            raise WorkflowError("The monthly branch price changed. Review the updated price", 409)
+        try:
+            price = StripeBillingProvider().catalog_price(price_id)
+        except (stripe.StripeError, BillingProviderError) as exc:
+            raise WorkflowError("The monthly branch price is temporarily unavailable", 502) from exc
+        recurring = price.get("recurring") or {}
+        if (
+            price.get("active") is not True or price.get("currency") != currency.lower()
+            or price.get("unit_amount") != expected.unit_amount or recurring.get("interval") != "month"
+            or recurring.get("interval_count") != 1
+        ):
+            raise WorkflowError("The monthly branch price changed. Review the updated price", 409)
 
     def open_subscription_management(self, tenant_id: UUID, subject: str) -> BillingPortalRead:
         provider = self._get_provider()

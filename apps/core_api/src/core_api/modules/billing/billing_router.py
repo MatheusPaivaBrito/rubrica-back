@@ -5,6 +5,7 @@ from uuid import UUID
 from core_api.infrastructure.auth_context import AuthContext, require_permission
 from core_api.modules.billing.billing_schema import (
     BillingAccountRead,
+    BillingBranchCheckoutCreate,
     BillingCapacityChangeRead,
     BillingCapacityConfirm,
     BillingCapacityQuoteCreate,
@@ -99,10 +100,12 @@ def create_checkout(
 def create_branch_checkout(
     tenant_id: UUID,
     review_id: UUID,
+    payload: BillingBranchCheckoutCreate | None = None,
     context: AuthContext = Depends(require_permission("documents:write")),
 ) -> BillingCheckoutRead:
     return billing_service.create_checkout(
         tenant_id, context.subject, "rubrica_team", "month", branch_review_id=review_id,
+        branch_price=payload.confirmed_price if payload else None,
     )
 
 

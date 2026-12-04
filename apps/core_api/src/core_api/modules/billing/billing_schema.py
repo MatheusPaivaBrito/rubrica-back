@@ -13,6 +13,19 @@ class BillingPlanPriceRead(BaseModel):
     unit_amount: int
 
 
+class BillingBranchPriceConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    currency: Literal["BRL", "USD", "EUR", "JPY"]
+    unit_amount: int = Field(ge=0, strict=True)
+
+
+class BillingBranchCheckoutCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmed_price: BillingBranchPriceConfirmation | None = None
+
+
 class BillingAccountRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -138,6 +151,10 @@ class BillingCapacityRead(BaseModel):
     can_purchase: bool
     pending_payment: bool
     invoice_url: str | None = None
+    scheduled_reduction_at: datetime | None = None
+    scheduled_seat_reduction: int = 0
+    scheduled_document_reduction: int = 0
+    can_reduce: bool = False
 
 
 class BillingCapacityQuoteCreate(BaseModel):
@@ -146,6 +163,7 @@ class BillingCapacityQuoteCreate(BaseModel):
     seats: int = Field(default=0, ge=0, le=999, strict=True)
     documents: int = Field(default=0, ge=0, le=100_000, strict=True)
     upgrade_to_team: bool = False
+    reduce: bool = False
 
 
 class BillingCapacityQuoteRead(BillingCapacityRead):
@@ -154,6 +172,7 @@ class BillingCapacityQuoteRead(BillingCapacityRead):
     contracted_seats: int
     documents_limit: int
     team_alternative_subtotal_minor: int | None = None
+    effective_at: datetime | None = None
 
 
 class BillingCapacityConfirm(BaseModel):
@@ -163,5 +182,5 @@ class BillingCapacityConfirm(BaseModel):
 
 
 class BillingCapacityChangeRead(BaseModel):
-    status: Literal["applied", "pending_payment"]
+    status: Literal["applied", "pending_payment", "scheduled"]
     invoice_url: str | None = None

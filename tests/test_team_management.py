@@ -507,6 +507,8 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
     branch = branch_plan is not None
     product = branch_plan or "rubrica_team"
     from core_api.modules.billing import billing_service as billing
+    from core_api.modules.billing.billing_entity import BillingPaymentEntity
+    from core_api.modules.billing.billing_schema import BillingBranchPriceConfirmation
     from core_api.modules.billing.billing_service import BillingService
     from core_api.modules.billing.providers.fake_provider import FakeBillingProvider
     from core_api.modules.tenant import business_upgrade_review as review
@@ -550,6 +552,20 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
     with pytest.raises(WorkflowError, match="approved before checkout"):
         service.create_checkout(tenant_id, subject, "rubrica_team", **checkout_options)
     review.record_decision(requested.id, "approved", "operator")
+    if branch:
+        amount = 9990 if branch_plan == "rubrica_team" else 4990
+        catalog = {
+            "active": True, "currency": "brl", "unit_amount": amount,
+            "recurring": {"interval": "month", "interval_count": 1},
+        }
+        monkeypatch.setattr(billing, "StripeBillingProvider", lambda: type("Catalog", (), {
+            "catalog_price": staticmethod(lambda price_id: catalog),
+        })())
+        stale_price = BillingBranchPriceConfirmation(currency="BRL", unit_amount=amount - 100)
+        with pytest.raises(WorkflowError, match="monthly branch price changed"):
+            service.create_checkout(tenant_id, subject, "rubrica_team", **checkout_options, branch_price=stale_price)
+        assert not hasattr(provider, "price_id")
+        checkout_options["branch_price"] = BillingBranchPriceConfirmation(currency="BRL", unit_amount=amount)
     checkout = service.create_checkout(tenant_id, subject, "rubrica_team", **checkout_options)
     service.create_checkout(tenant_id, subject, "rubrica_team", **checkout_options)
     assert provider.product_code == product
@@ -580,6 +596,16 @@ def test_approved_business_checkout_activates_separate_workspace_only_after_paid
         )
 
     if branch:
+        BillingPaymentEntity.__table__.create(factory.kw["bind"], checkfirst=True)
+        with factory.begin() as db:
+            db.add_all(BillingPaymentEntity(
+                tenant_id=workspace_id, provider="stripe", provider_payment_id=invoice_id,
+                provider_event_id=f"event_{invoice_id}", status="paid", currency="BRL", amount_paid_minor=amount,
+            ) for workspace_id, invoice_id in ((tenant_id, "in_sede"), (destination_id, "in_filial")))
+        assert [item.provider_payment_id for item in service.payments(tenant_id, subject)] == ["in_sede"]
+        assert [item.provider_payment_id for item in service.payments(destination_id, subject)] == ["in_filial"]
+        with pytest.raises(WorkflowError, match="Tenant access denied"):
+            service.payments(destination_id, "member1@example.local")
         listed = review.list_branch_reviews(tenant_id, subject)[0]
         assert listed.workspace_active and listed.member_count == 0
         assert module.tenant_service.list_members(destination_id, subject) == []
@@ -1129,3 +1155,116 @@ def test_staging_seed_can_subscribe_to_its_current_business_plan_without_losing_
     assert not service.account(tenant_id, admin).can_activate_test_subscription
     with pytest.raises(WorkflowError, match="already active"):
         service.create_checkout(tenant_id, admin, "rubrica_team")
+
+
+@pytest.mark.parametrize(("remove_seats", "remove_docs"), [(2, 0), (0, 20), (1, 15)])
+def test_reduce_paid_addons_at_renewal(team_db, monkeypatch, remove_seats, remove_docs):
+    import stripe
+
+    from core_api.infrastructure.settings import settings
+    from core_api.modules.billing import capacity_service as capacity
+    from core_api.modules.billing.billing_schema import BillingCapacityQuoteCreate
+    from core_api.modules.billing.billing_service import BillingService
+
+    factory, tenant_id, _ = team_db
+    monkeypatch.setattr(capacity, "SessionLocal", factory)
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", "sk_test_fixture")
+    prices = {"price_professional": 6990, "price_seat": 1490, "price_document": 30}
+    for key, price_id in (
+        ("PROFESSIONAL", "price_professional"), ("SEAT", "price_seat"), ("DOCUMENT_PACK", "price_document"),
+    ):
+        monkeypatch.setattr(settings, f"STRIPE_PRICE_{key}_MONTHLY_BRL", price_id)
+
+    quantities = {"price_professional": 1, "price_seat": 2, "price_document": 20}
+
+    def item(price_id, quantity):
+        return {"id": f"si_{price_id}", "quantity": quantity, "price": {
+            "id": price_id, "currency": "brl", "unit_amount": prices[price_id], "recurring": {"interval": "month"},
+        }}
+
+    with factory.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        account.provider = "stripe"
+        account.provider_subscription_id = "sub_capacity"
+        account.provider_customer_id = "cus_capacity"
+        account.current_product_code = "rubrica_intermediate"
+        account.contracted_seats = 5
+        account.extra_documents = 20
+
+    renewal = int((DateTimeService.utc_now() + timedelta(days=2)).timestamp())
+    start = renewal - 30 * 24 * 60 * 60
+    sub = {
+        "id": "sub_capacity", "currency": "brl", "status": "active", "collection_method": "charge_automatically",
+        "customer": "cus_capacity", "current_period_end": renewal,
+        "items": {"data": [item(price_id, count) for price_id, count in quantities.items()]},
+        "latest_invoice": {"id": "in_base", "status": "paid"},
+    }
+    phase = {
+        "start_date": start, "end_date": renewal,
+        "items": [{"price": price_id, "quantity": count} for price_id, count in quantities.items()],
+    }
+    schedule = {"id": "sub_sched_capacity", "subscription": "sub_capacity", "status": "active",
+                "phases": [phase], "current_phase": {"start_date": start, "end_date": renewal}}
+    modifications = []
+
+    def create(*, from_subscription, idempotency_key):
+        assert from_subscription == sub["id"] and idempotency_key.endswith("-create")
+        sub["schedule"] = schedule["id"]
+        return stripe.StripeObject.construct_from(schedule, "fixture")
+
+    def modify(schedule_id, **kwargs):
+        assert schedule_id == schedule["id"]
+        modifications.append(kwargs)
+        schedule.update(phases=kwargs["phases"], metadata=kwargs["metadata"])
+
+    def release(schedule_id, **kwargs):
+        assert schedule_id == schedule["id"]
+        sub.pop("schedule")
+
+    monkeypatch.setattr(stripe.Subscription, "retrieve", lambda *a, **k: stripe.StripeObject.construct_from(sub, "fixture"))
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "retrieve", lambda *a, **k: stripe.StripeObject.construct_from(schedule, "fixture"))
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "create", create)
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "modify", modify)
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "release", release)
+    monkeypatch.setattr(stripe.Invoice, "create_preview", lambda **kwargs: pytest.fail("Reduction charged today"))
+    monkeypatch.setattr(stripe.Subscription, "modify", lambda **kwargs: pytest.fail("Current capacity changed"))
+
+    subject = "member0@example.local"
+    with pytest.raises(WorkflowError, match="only remove purchased"):
+        capacity.quote_capacity(tenant_id, subject, BillingCapacityQuoteCreate(reduce=True, seats=3))
+    request = BillingCapacityQuoteCreate(reduce=True, seats=remove_seats, documents=remove_docs)
+    quote = capacity.quote_capacity(tenant_id, subject, request)
+    assert int(quote.effective_at.timestamp()) == renewal
+    assert (quote.estimated_proration_minor, quote.contracted_seats, quote.documents_limit) == (0, 5 - remove_seats, 100 - remove_docs)
+    assert capacity.confirm_capacity(tenant_id, subject, quote.token).status == "scheduled"
+    assert capacity.confirm_capacity(tenant_id, subject, quote.token).status == "scheduled"
+    assert len(modifications) == 1
+    change = modifications[0]
+    assert change["end_behavior"] == "release" and change["proration_behavior"] == "none"
+    current, future = change["phases"]
+    assert current["end_date"] == future["start_date"] == renewal
+    assert {row["price"]: row["quantity"] for row in current["items"]} == quantities
+    expected = quantities | {"price_seat": 2 - remove_seats, "price_document": 20 - remove_docs}
+    assert {row["price"]: row["quantity"] for row in future["items"]} == {key: value for key, value in expected.items() if value}
+    summary = capacity.current_capacity(tenant_id, subject)
+    assert (summary.scheduled_seat_reduction, summary.scheduled_document_reduction) == (remove_seats, remove_docs)
+    assert summary.can_reduce and not summary.can_purchase
+    with factory() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        assert (account.contracted_seats, account.extra_documents) == (5, 20)
+
+    if remove_seats == 1:
+        undo = capacity.quote_capacity(tenant_id, subject, BillingCapacityQuoteCreate(reduce=True))
+        assert capacity.confirm_capacity(tenant_id, subject, undo.token).status == "applied"
+        assert capacity.current_capacity(tenant_id, subject).scheduled_reduction_at is None
+        return
+
+    with factory.begin() as db:
+        updated = sub | {"items": {"data": [item(key, count) for key, count in expected.items() if count]}}
+        assert BillingService._apply_event(db, "customer.subscription.updated", updated, tenant_id)
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        assert (account.contracted_seats, account.extra_documents) == (5 - remove_seats, 20 - remove_docs)
+    sub.update(updated)
+    schedule["current_phase"] = {"start_date": renewal}
+    summary = capacity.current_capacity(tenant_id, subject)
+    assert summary.scheduled_reduction_at is None and summary.can_purchase and summary.can_reduce
