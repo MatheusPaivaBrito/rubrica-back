@@ -158,6 +158,7 @@ class BillingCapacityRead(BaseModel):
     recurring_subtotal_minor: int
     can_purchase: bool
     pending_payment: bool
+    payment_failed: bool = False
     invoice_url: str | None = None
     scheduled_reduction_at: datetime | None = None
     scheduled_seat_reduction: int = 0
@@ -191,4 +192,5 @@ class BillingCapacityConfirm(BaseModel):
 
 class BillingCapacityChangeRead(BaseModel):
     status: Literal["applied", "pending_payment", "scheduled"]
+    payment_failed: bool = False
     invoice_url: str | None = None

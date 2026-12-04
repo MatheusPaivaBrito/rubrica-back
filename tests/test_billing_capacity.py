@@ -381,8 +381,12 @@ def test_decline_with_partial_pending_items_can_be_paid_with_a_replacement_card(
 
     case.api.purchase.side_effect = decline
     result = confirm(case, quote)
-    assert (result.status, result.invoice_url) == ("pending_payment", invoice["hosted_invoice_url"])
+    assert (result.status, result.invoice_url, result.payment_failed) == ("pending_payment", invoice["hosted_invoice_url"], True)
     assert_addons(case, 5, 20)
+    assert not capacity.current_capacity(case.ids["branch_a"], ADMIN).payment_failed
+    with case.db.begin() as db:
+        billing.BillingService._apply_event(db, "invoice.payment_failed", invoice, case.ids["branch_a"])
+    assert capacity.current_capacity(case.ids["branch_a"], ADMIN).payment_failed
 
     customer = Mock(return_value={"invoice_settings": {"default_payment_method": "pm_replacement"}})
     def pay_original(*args, **kwargs):
@@ -395,7 +399,8 @@ def test_decline_with_partial_pending_items_can_be_paid_with_a_replacement_card(
     monkeypatch.setattr(stripe.Customer, "retrieve", customer)
     monkeypatch.setattr(stripe.Invoice, "pay", pay)
     result = capacity.retry_capacity_payment(case.ids["branch_a"], ADMIN)
-    assert result.status == "applied"
+    assert result.status == "applied" and not result.payment_failed
+    assert not capacity.current_capacity(case.ids["branch_a"], ADMIN).payment_failed
     pay.assert_called_once_with(
         invoice["id"], payment_method="pm_replacement",
         idempotency_key=f"rubrica-capacity-payment-{invoice['id']}-pm_replacement",

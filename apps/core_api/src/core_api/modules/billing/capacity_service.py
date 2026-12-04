@@ -178,10 +178,23 @@ def _preview_proration(subscription_id, items, timestamp):
     return max(amount, 0)
 
 
+def _has_failed_attempt(db, tenant_id: UUID, subscription, invoice) -> bool:
+    return bool(
+        _is_capacity_invoice(subscription, invoice) and invoice.get("status") == "open"
+        and db.scalar(select(BillingPaymentEntity.id).filter_by(
+            provider="stripe", provider_payment_id=invoice["id"], tenant_id=tenant_id,
+            provider_subscription_id=subscription.id, status="failed", deleted_at=None,
+        ))
+    )
+
+
 def current_capacity(tenant_id: UUID, subject: str) -> BillingCapacityRead:
     with SessionLocal() as database:
         _, account, _, sub = _stripe_connection(database, tenant_id, subject)
-        return _capacity_read(account, sub, _items(sub), _reduction_schedule(sub))
+        capacity = _capacity_read(account, sub, _items(sub), _reduction_schedule(sub))
+        if capacity.pending_payment:
+            capacity.payment_failed = _has_failed_attempt(database, tenant_id, sub, _invoice(sub))
+        return capacity
 
 
 def quote_capacity(tenant_id: UUID, subject: str, request: BillingCapacityQuoteCreate) -> BillingCapacityQuoteRead:
@@ -525,6 +538,7 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
         after = [tuple(item) for item in quote["after"]]
         grouped = _items(sub)
         subscription_items = StripeBillingProvider._priced_quantities(grouped.values())
+        payment_failed = False
         matched = _matches_capacity_invoice(sub, quote["invoice"], after, subscription_items)
         zero_proration = (
             quote["proration"] == 0 and invoice.get("id") == quote["invoice"]
@@ -551,6 +565,7 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
                     expand=["latest_invoice"], idempotency_key=key,
                 )
             except stripe.CardError as exc:
+                payment_failed = True
                 try:
                     updated = stripe.Subscription.retrieve(sub.id, expand=["latest_invoice"])
                 except stripe.StripeError as read_error:
@@ -590,6 +605,7 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
             billing_service._commit_pending_change(account)
         return BillingCapacityChangeRead(
             status="applied" if applied else "pending_payment",
+            payment_failed=not applied and (payment_failed or _has_failed_attempt(database, tenant_id, sub, invoice)),
             invoice_url=invoice.get("hosted_invoice_url") if invoice_id else None,
         )
 
@@ -621,7 +637,9 @@ def retry_capacity_payment(tenant_id: UUID, subject: str) -> BillingCapacityChan
                     idempotency_key=f"rubrica-capacity-payment-{invoice_id}-{method}",
                 )
             except stripe.CardError:
-                return BillingCapacityChangeRead(status="pending_payment", invoice_url=invoice.get("hosted_invoice_url"))
+                return BillingCapacityChangeRead(
+                    status="pending_payment", payment_failed=True, invoice_url=invoice.get("hosted_invoice_url"),
+                )
             except stripe.StripeError as exc:
                 raise WorkflowError("The add-on payment could not be retried", 502) from exc
         if invoice.get("id") != invoice_id or not _is_capacity_invoice(subscription, invoice):
