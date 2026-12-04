@@ -133,6 +133,14 @@ def update_signer_workspace_choice(
     )
 
 
+@router.delete("/signature-requests/{request_id}/signers/{signer_id}", response_model=SignatureRequestRead, tags=["signature requests - command"])
+def remove_draft_signer(
+    request_id: UUID, signer_id: UUID,
+    context: AuthContext = Depends(require_permission("signature_requests:write")),
+) -> SignatureRequestRead:
+    return workflow_service.remove_draft_signer(str(request_id), str(signer_id), context.subject)
+
+
 @router.put("/signature-requests/{request_id}/signers/{signer_id}/signature-mode", response_model=SignerRead, tags=["signature requests - command"])
 async def update_signer_signature_mode(request_id: UUID, signer_id: UUID, payload: SignerSignatureModeUpdate, context: AuthContext = Depends(require_permission("signature_requests:write"))) -> SignerRead:
     return workflow_service.update_signer_signature_mode(str(request_id), str(signer_id), context.subject, payload.signature_mode)

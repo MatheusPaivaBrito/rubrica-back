@@ -4094,34 +4094,64 @@ def test_company_invitation_locks_the_issuer_even_when_personal_signing_is_permi
     assert context.signer.represented_tenant_id == case.tenant_id
 
 
-def test_business_member_requires_personal_permission_and_workspace(representative_draft):
+def test_business_member_personal_signing_uses_evidence_and_can_be_replaced(representative_draft):
     case = representative_draft
     payload = SignerCreate(
         name="Registered Representative", email=case.member, participant_role="personal_signer",
     )
     assert not next(item for item in case.options(case.request.id, case.owner) if item.email == case.member).can_sign_personally
-    with SessionLocal.begin() as db:
-        _qa_membership(db, case.tenant_id, case.member).sign_company_only = False
     with pytest.raises(WorkflowError) as denied:
         case.add_signer(case.request.id, payload, case.owner)
     assert denied.value.status_code == 403
-
-    personal_id = uuid4()
     with SessionLocal.begin() as db:
-        db.add(TenantEntity(id=personal_id, name="QA personal space", slug=f"qa-{personal_id}", kind="personal"))
-        db.flush()
-        db.add(TenantMemberEntity(
-            tenant_id=personal_id, auth_user_id=case.member, auth_user_uuid=case.member_user_id,
-            role="admin", status="active",
-        ))
+        _qa_membership(db, case.tenant_id, case.member).sign_company_only = False
+        db.get(TenantEntity, case.tenant_id).country_code = "BR"
     assert next(item for item in case.options(case.request.id, case.owner) if item.email == case.member).can_sign_personally
     signer = case.add_signer(case.request.id, payload, case.owner)
     assert signer.participant_role == "personal_signer"
     assert signer.represented_tenant_id is None and not signer.allow_workspace_choice
+    assert signer.signature_mode == "evidence"
+    with pytest.raises(WorkflowError) as mode_denied:
+        case.as_user(case.owner, case.workflow.update_signer_signature_mode,
+                     case.request.id, signer.id, case.owner, SignatureMode.SERPRO_TIMESTAMP)
+    assert mode_denied.value.status_code == 403
     assert all(item.email != case.member for item in case.options(case.request.id, case.owner))
     with pytest.raises(WorkflowError) as duplicate:
         case.add_signer(case.request.id, _representative_payload(case, case.member_id), case.owner)
     assert duplicate.value.status_code == 409
+
+
+    with SessionLocal.begin() as db:
+        draft = db.get(SignatureRequestEntity, case.request.id)
+        draft.stamp_placements = [{"signer_id": str(signer.id), "page": 1}]
+        draft.stamp_customization_snapshot = {
+            "schema": "per-signer-v1", "default": {"show_logo": False},
+            "by_signer": {str(signer.id): {"show_logo": True}},
+        }
+    updated = case.as_user(case.owner, case.workflow.remove_draft_signer, case.request.id, signer.id, case.owner)
+    assert updated.signer_count == 0
+    with SessionLocal() as db:
+        draft = db.get(SignatureRequestEntity, case.request.id)
+        assert draft.stamp_placements is None
+        assert draft.stamp_customization_snapshot == {"show_logo": False}
+    assert next(item for item in case.options(case.request.id, case.owner) if item.email == case.member).can_sign_personally
+    company = case.add_signer(case.request.id, _representative_payload(case, case.member_id), case.owner)
+    assert company.id != signer.id
+    assert company.represented_tenant_id == case.tenant_id
+
+
+def test_open_request_preserves_signer_when_removal_is_attempted(representative_draft, monkeypatch):
+    case = representative_draft
+    monkeypatch.setattr(
+        "core_api.modules.signature_request.database_workflow_service.send_signature_invitation", lambda **_kwargs: None,
+    )
+    signer = case.add_signer(case.request.id, _representative_payload(case, case.member_id), case.owner)
+    case.as_user(case.owner, case.workflow.open_request, case.request.id, case.owner)
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(case.owner, case.workflow.remove_draft_signer, case.request.id, signer.id, case.owner)
+    assert denied.value.status_code == 409
+    with SessionLocal() as db:
+        assert db.get(SignerEntity, signer.id) is not None
 
 
 def test_self_signer_uses_registered_identity_and_prevents_duplicates(representative_draft):

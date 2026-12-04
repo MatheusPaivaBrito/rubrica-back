@@ -150,7 +150,6 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
 
     from auth_api.infrastructure.settings import settings as auth_settings
     from core_api.infrastructure.settings import settings
-    from core_api.modules.signature_request.database_workflow_service import database_workflow_service
 
     engine = create_engine("sqlite://")
     session = sessionmaker(engine)
@@ -207,5 +206,7 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
                 ))
                 assert member.sign_company_only == (users[email] == suspended)
                 assert member.status == ("suspended" if users[email] == suspended else "active")
-                assert database_workflow_service._has_personal_workspace(db, users[email], email)
+                assert db.scalar(select(seed.TenantEntity.id).join(seed.TenantMemberEntity).where(
+                    seed.TenantEntity.kind == "personal", seed.TenantMemberEntity.auth_user_uuid == users[email],
+                )) is not None
     engine.dispose()
