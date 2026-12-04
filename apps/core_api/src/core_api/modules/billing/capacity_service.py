@@ -553,5 +553,5 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
             billing_service._commit_pending_change(account)
         return BillingCapacityChangeRead(
             status="applied" if applied else "pending_payment",
-            invoice_url=invoice.get("hosted_invoice_url") if not applied else None,
+            invoice_url=invoice.get("hosted_invoice_url") if invoice_id else None,
         )

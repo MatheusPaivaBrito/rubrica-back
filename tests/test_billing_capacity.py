@@ -374,7 +374,7 @@ def test_purchase_recovers_a_paid_proration_without_resending_after_timeout(bran
 
     def apply_and_lose_response(*args, **kwargs):
         case.sub["items"]["data"][1]["quantity"] = 3
-        case.sub["latest_invoice"] = purchase_invoice()
+        case.sub["latest_invoice"] = purchase_invoice(hosted_invoice_url="https://invoice.stripe.com/fixture")
         raise stripe.APIConnectionError("Response lost")
 
     case.api.purchase.side_effect = apply_and_lose_response
@@ -382,9 +382,27 @@ def test_purchase_recovers_a_paid_proration_without_resending_after_timeout(bran
         confirm(case, quote)
     assert failed.value.status_code == 502
     assert_addons(case, 5, 20)
-    assert confirm(case, quote).status == "applied"
+    result = confirm(case, quote)
+    assert result.status == "applied"
+    assert result.invoice_url == "https://invoice.stripe.com/fixture"
     case.api.purchase.assert_called_once()
     assert case.api.purchase.call_args.args == ("sub_branch_a",)
+    assert_addons(case, 6, 20)
+
+
+def test_zero_proration_does_not_open_the_previous_invoice(branch_billing):
+    case = branch_billing
+    case.api.invoice.return_value = {"lines": {"data": []}}
+    previous_invoice = {**case.sub["latest_invoice"], "hosted_invoice_url": "https://invoice.stripe.com/previous"}
+    quote = quote_purchase(case)
+    plan, _, documents = case.sub["items"]["data"]
+    set_purchase_result(
+        case, invoice=previous_invoice,
+        items=[plan, subscription_item("price_seat", 3, 1490), documents],
+    )
+
+    result = confirm(case, quote)
+    assert (result.status, result.invoice_url) == ("applied", None)
     assert_addons(case, 6, 20)
 
 
