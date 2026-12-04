@@ -23,7 +23,7 @@ def stripe_fixture(monkeypatch):
     monkeypatch.setattr(seed.settings, "BILLING_PROVIDER", "stripe")
     monkeypatch.setattr(seed.settings, "STRIPE_SECRET_KEY", "sk_test_fixture")
     monkeypatch.setenv("ALLOW_STAGING_TEST_SEED", "1")
-    for plan in ("ESSENTIAL", "PROFESSIONAL", "TEAM", "PROFESSIONAL_BRANCH", "TEAM_BRANCH"):
+    for plan in ("ESSENTIAL", "PROFESSIONAL", "TEAM", "PROFESSIONAL_BRANCH", "TEAM_BRANCH", "SEAT", "DOCUMENT_PACK"):
         monkeypatch.setattr(seed.settings, f"STRIPE_PRICE_{plan}_MONTHLY_BRL", f"price_{plan.lower()}")
 
     class FakeStripe:
@@ -136,7 +136,7 @@ def test_seed_recovers_existing_subscription_after_interrupted_link(stripe_fixtu
     session, client, workspace = stripe_fixture
     tenant_id = workspace(TEAM)
     client.paid = False
-    with pytest.raises(RuntimeError, match="paid Stripe test subscription"):
+    with pytest.raises(RuntimeError, match="paid Stripe test invoice"):
         seed.seed_stripe_subscriptions((tenant_id,))
     with session() as db:
         account = db.scalar(select(BillingAccountEntity))
@@ -178,13 +178,13 @@ def test_seed_recovers_only_a_paid_invoice_for_the_same_test_customer(stripe_fix
     session, client, workspace = stripe_fixture
     tenant_id = workspace(PROFESSIONAL, branch=True)
     client.paid = False
-    with pytest.raises(RuntimeError, match="paid Stripe test subscription"):
+    with pytest.raises(RuntimeError, match="paid Stripe test invoice"):
         seed.seed_stripe_subscriptions((tenant_id,))
 
     client.subscription.latest_invoice.status = "paid"
     for field, value in invoice_change.items():
         client.subscription.latest_invoice[field] = value
-    with pytest.raises(RuntimeError, match="paid Stripe test subscription"):
+    with pytest.raises(RuntimeError, match="paid Stripe test invoice"):
         seed.seed_stripe_subscriptions((tenant_id,))
 
     assert (client.customer_creates, client.subscription_creates) == (1, 1)
@@ -215,6 +215,10 @@ def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreate
     session, client, workspace = stripe_fixture
     original_id = workspace(TEAM, branch=True)
     seed.seed_stripe_subscriptions((original_id,))
+    client.subscription["items"]["data"].extend([
+        {"price": client.get_price("price_seat"), "quantity": 5},
+        {"price": client.get_price("price_document_pack"), "quantity": 20},
+    ])
 
     with session.begin() as db:
         for entity in (BillingPaymentEntity, BillingAccountEntity, TenantEntity):
@@ -226,3 +230,20 @@ def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreate
     with session() as db:
         account = db.scalar(select(BillingAccountEntity))
         assert (account.provider_customer_id, account.provider_subscription_id) == ("cus_fixture", "sub_fixture")
+        assert (account.contracted_seats, account.extra_documents) == (15, 20)
+
+
+def test_seed_rejects_unconfigured_items_when_recovering_a_subscription(stripe_fixture):
+    session, client, workspace = stripe_fixture
+    tenant_id = workspace(TEAM)
+    client.paid = False
+    with pytest.raises(RuntimeError, match="paid Stripe test invoice"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+    client.subscription.latest_invoice.status = "paid"
+    client.subscription["items"]["data"].append({"price": client.get_price("price_unrelated"), "quantity": 1})
+
+    with pytest.raises(RuntimeError, match="items differ from the configured monthly catalog"):
+        seed.seed_stripe_subscriptions((tenant_id,))
+    assert (client.customer_creates, client.subscription_creates) == (1, 1)
+    with session() as db:
+        assert db.scalar(select(BillingAccountEntity)).provider == "fake"

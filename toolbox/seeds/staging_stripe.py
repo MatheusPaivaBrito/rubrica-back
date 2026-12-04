@@ -48,6 +48,7 @@ def _stripe_test_client():
 
     return stripe.StripeClient(key, max_network_retries=2).v1
 
+
 def _eligible(tenant, account) -> bool:
     return bool(
         tenant and tenant.deleted_at is None and tenant.status == "active" and tenant.workspace_closed_at is None
@@ -56,6 +57,30 @@ def _eligible(tenant, account) -> bool:
         and not account.provider_subscription_id and not account.pending_change_kind and not account.pending_provider_invoice_id
         and account.current_product_code in {ESSENTIAL, PROFESSIONAL, TEAM}
     )
+
+
+def _matches_monthly_items(subscription, price_id: str, currency: str, plan: str) -> bool:
+    collection = subscription.get("items") or {}
+    expected = {price_id: 1}
+    if plan in BillingService.BUSINESS_PRODUCT_CODES:
+        for group, limit in (("SEAT", 999), ("DOCUMENT_PACK", 100_000)):
+            addon = BillingService._configured_prices(group, "MONTHLY").get(currency)
+            if addon:
+                expected[addon] = limit
+    seen = set()
+    for item in collection.get("data") or []:
+        price = item.get("price") or {}
+        item_price = price.get("id")
+        quantity = item.get("quantity")
+        recurring = price.get("recurring") or {}
+        if (
+            item_price not in expected or item_price in seen or type(quantity) is not int
+            or not 0 < quantity <= expected[item_price] or price.get("currency") != currency.lower()
+            or recurring.get("interval") != "month" or recurring.get("interval_count") != 1
+        ):
+            return False
+        seen.add(item_price)
+    return not collection.get("has_more") and price_id in seen
 
 
 def _link_subscription(db, client, tenant, account) -> None:
@@ -105,17 +130,21 @@ def _link_subscription(db, client, tenant, account) -> None:
         options={"idempotency_key": f"rubrica-staging-seed-subscription-{workspace}"},
     )
     invoice = subscription.get("latest_invoice") or {}
-    items = (subscription.get("items") or {}).get("data") or []
     subscription_metadata = subscription.get("metadata") or {}
     if (
         subscription.get("livemode") is not False or subscription.get("customer") != customer.id
         or subscription_metadata.get("source") != SEED_SOURCE or subscription_metadata.get("tenant_id") != workspace
-        or subscription.get("status") != "active" or not isinstance(invoice, Mapping) or invoice.get("livemode") is not False
+        or subscription.get("status") != "active"
+    ):
+        raise RuntimeError(f"No matching active Stripe test subscription was found for {tenant.slug}.")
+    if not isinstance(invoice, Mapping) or (
+        invoice.get("livemode") is not False
         or invoice.get("status") != "paid" or BillingService._invoice_subscription_id(invoice) != subscription.id
         or BillingService._stripe_id(invoice.get("customer")) != customer.id or invoice.get("currency") != currency.lower()
         or type(invoice.get("amount_paid")) is not int or invoice["amount_paid"] <= 0
-        or len(items) != 1 or items[0].get("quantity") != 1 or (items[0].get("price") or {}).get("id") != price_id
     ):
-        raise RuntimeError(f"No matching paid Stripe test subscription was found for {tenant.slug}.")
+        raise RuntimeError(f"No matching paid Stripe test invoice was found for {tenant.slug}.")
+    if not _matches_monthly_items(subscription, price_id, currency, plan):
+        raise RuntimeError(f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}.")
     BillingService._apply_event(db, "customer.subscription.created", subscription, tenant.id)
     BillingService._apply_event(db, "invoice.payment_succeeded", invoice, tenant.id)
