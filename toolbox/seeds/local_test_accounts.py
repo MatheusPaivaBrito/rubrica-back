@@ -273,8 +273,10 @@ def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, pro
                     tenant_id=tenant.id, auth_user_id=email, auth_user_uuid=users[email],
                     role="admin" if index == 0 else "member", status="active",
                     joined_at=DateTimeService.utc_now(),
-                    sign_company_only=not (staging and index == 1),
+                    sign_company_only=not staging,
                 ))
+            elif staging and membership.status == "active" and membership.deleted_at is None:
+                membership.sign_company_only = False
         return tenant.id
 
 
@@ -309,8 +311,10 @@ def _lifetime_tenant(users: dict[str, UUID], *, staging: bool = False) -> None:
                     tenant_id=tenant.id, auth_user_id=email, auth_user_uuid=users[email],
                     role="admin" if index == 0 else "member", status="active",
                     joined_at=DateTimeService.utc_now(),
-                    sign_company_only=not (staging and index == 1),
+                    sign_company_only=not staging,
                 ))
+            elif staging and membership.status == "active" and membership.deleted_at is None:
+                membership.sign_company_only = False
         tenant_id = tenant.id
     change_lifetime_access(
         tenant_id,

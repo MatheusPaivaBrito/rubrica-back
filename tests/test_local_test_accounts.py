@@ -186,13 +186,26 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
 
     users, rebuilt_ids = provision({key: UUID(value) for key, value in captured.items()})
     assert rebuilt_ids == original_ids
+    with session.begin() as db:
+        members = db.scalars(select(seed.TenantMemberEntity).where(
+            seed.TenantMemberEntity.tenant_id == rebuilt_ids[-1],
+        )).all()
+        for member in members:
+            member.sign_company_only = True
+        suspended = users[seed.TEAM[-1][0]]
+        next(member for member in members if member.auth_user_uuid == suspended).status = "suspended"
+
+    for accounts, cnpj, name, plan in seed.PAID_BUSINESSES:
+        seed._business_tenant(users, accounts, cnpj, name, plan, staging=True)
+
     with session() as db:
         for members, tenant_id in zip((seed.PROFESSIONAL, seed.TEAM), rebuilt_ids[1:], strict=True):
-            for index, (email, _) in enumerate(members):
+            for email, _ in members:
                 member = db.scalar(select(seed.TenantMemberEntity).where(
                     seed.TenantMemberEntity.tenant_id == tenant_id,
                     seed.TenantMemberEntity.auth_user_uuid == users[email],
                 ))
-                assert member.sign_company_only == (index != 1)
+                assert member.sign_company_only == (users[email] == suspended)
+                assert member.status == ("suspended" if users[email] == suspended else "active")
                 assert database_workflow_service._has_personal_workspace(db, users[email], email)
     engine.dispose()
