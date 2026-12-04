@@ -162,6 +162,7 @@ class StripeBillingProvider:
         subscription_id: str | None = None,
         completion_url: str | None = None,
         price_id: str | None = None,
+        update_card: bool = False,
     ) -> ProviderSession:
         parameters: dict[str, object] = {
             "customer": customer_id,
@@ -169,7 +170,12 @@ class StripeBillingProvider:
         }
         if settings.STRIPE_PORTAL_CONFIGURATION_ID:
             parameters["configuration"] = settings.STRIPE_PORTAL_CONFIGURATION_ID
-        if subscription_id:
+        if update_card:
+            parameters["flow_data"] = {
+                "type": "payment_method_update",
+                "after_completion": {"type": "redirect", "redirect": {"return_url": return_url}},
+            }
+        elif subscription_id:
             subscription = self.retrieve_subscription(subscription_id)
             if subscription.get("cancel_at_period_end") or subscription.get("cancel_at"):
                 raise CheckoutConflictError("Resume the subscription in the billing portal before changing its plan")

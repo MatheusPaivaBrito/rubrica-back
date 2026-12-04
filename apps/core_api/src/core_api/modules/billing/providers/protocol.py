@@ -70,6 +70,7 @@ class BillingProvider(Protocol):
         subscription_id: str | None = None,
         completion_url: str | None = None,
         price_id: str | None = None,
+        update_card: bool = False,
     ) -> ProviderSession: ...
 
     def retrieve_subscription(self, subscription_id: str) -> Mapping[str, Any]: ...

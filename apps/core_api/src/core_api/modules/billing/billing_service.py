@@ -589,7 +589,7 @@ class BillingService:
         ):
             raise WorkflowError("The monthly branch price changed. Review the updated price", 409)
 
-    def open_subscription_management(self, tenant_id: UUID, subject: str) -> BillingPortalRead:
+    def open_subscription_management(self, tenant_id: UUID, subject: str, *, update_card: bool = False) -> BillingPortalRead:
         provider = self._get_provider()
         with SessionLocal() as database:
             tenant_service.require_role(database, tenant_id, subject, {"admin"}, allow_over_limit=True)
@@ -600,6 +600,7 @@ class BillingService:
                 portal = provider.create_portal_session(
                     customer_id=account.provider_customer_id,
                     return_url=f"{settings.PUBLIC_WEB_URL.rstrip('/')}/plan?tenant={tenant_id}&billing=updated",
+                    **({"update_card": True} if update_card else {}),
                 )
             except BillingProviderError as exc:
                 raise WorkflowError(str(exc), 502) from exc

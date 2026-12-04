@@ -25,7 +25,7 @@ from core_api.modules.billing.billing_schema import (
     BillingWebhookRead,
 )
 from core_api.modules.billing.billing_service import billing_service
-from core_api.modules.billing.capacity_service import confirm_capacity, current_capacity, quote_capacity
+from core_api.modules.billing.capacity_service import confirm_capacity, current_capacity, quote_capacity, retry_capacity_payment
 
 
 router = APIRouter(prefix="/billing", tags=["billing"])
@@ -52,6 +52,13 @@ def purchase_capacity(
     context: AuthContext = Depends(require_permission("documents:write")),
 ) -> BillingCapacityChangeRead:
     return confirm_capacity(tenant_id, context.subject, payload.token)
+
+
+@router.post("/tenants/{tenant_id}/capacity/retry-payment", response_model=BillingCapacityChangeRead)
+def retry_addon_payment(
+    tenant_id: UUID, context: AuthContext = Depends(require_permission("documents:write")),
+) -> BillingCapacityChangeRead:
+    return retry_capacity_payment(tenant_id, context.subject)
 
 
 @router.get("/tenants/{tenant_id}/payments", response_model=list[BillingPaymentRead])
@@ -120,9 +127,10 @@ def create_branch_checkout(
 @router.post("/tenants/{tenant_id}/subscription-management", response_model=BillingPortalRead)
 def open_subscription_management(
     tenant_id: UUID,
+    update_card: bool = False,
     context: AuthContext = Depends(require_permission("documents:write")),
 ) -> BillingPortalRead:
-    return billing_service.open_subscription_management(tenant_id, context.subject)
+    return billing_service.open_subscription_management(tenant_id, context.subject, update_card=update_card)
 
 
 @router.post("/tenants/{tenant_id}/portal", response_model=BillingPortalRead)

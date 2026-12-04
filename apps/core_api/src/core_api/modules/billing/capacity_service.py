@@ -129,7 +129,9 @@ def _capacity_read(account, subscription, grouped, schedule=None):
         lines=lines,
         recurring_subtotal_minor=sum(line.quantity * line.unit_amount_minor for line in lines),
         pending_payment=pending,
-        invoice_url=invoice.get("hosted_invoice_url") if pending and invoice.get("status") == "open" else None,
+        invoice_url=invoice.get("hosted_invoice_url") if (
+            pending and invoice.get("status") == "open" and _is_capacity_invoice(subscription, invoice)
+        ) else None,
         can_purchase=can_change and (not subscription.get("schedule") or (schedule is not None and future is None)),
         can_reduce=can_change and (not subscription.get("schedule") or schedule is not None)
         and any(kind in grouped for kind in ("seat", "document")),
@@ -467,22 +469,47 @@ def _confirm_reduction(account, sub, quote, token):
     return BillingCapacityChangeRead(status="scheduled")
 
 
+def _is_capacity_invoice(subscription, invoice) -> bool:
+    customer = BillingService._stripe_id(subscription.get("customer"))
+    return bool(
+        invoice.get("id") and invoice.get("billing_reason") == "subscription_update"
+        and BillingService._invoice_subscription_id(invoice) == subscription.get("id")
+        and customer and BillingService._stripe_id(invoice.get("customer")) == customer
+        and invoice.get("currency") == subscription.get("currency")
+    )
+
+
 def _matches_capacity_invoice(subscription, previous_invoice, target, current_items):
     invoice = _invoice(subscription)
-    if (
-        not invoice.get("id") or invoice["id"] == previous_invoice
-        or invoice.get("billing_reason") != "subscription_update"
-        or BillingService._invoice_subscription_id(invoice) != subscription.get("id")
-        or BillingService._stripe_id(invoice.get("customer")) != BillingService._stripe_id(subscription.get("customer"))
-        or invoice.get("currency") != subscription.get("currency")
-    ):
+    if not _is_capacity_invoice(subscription, invoice) or invoice["id"] == previous_invoice:
         return False
     pending = subscription.get("pending_update") or {}
     if invoice.get("status") == "paid":
         return not pending and current_items == target
-    return invoice.get("status") == "open" and StripeBillingProvider._priced_quantities(
-        pending.get("subscription_items") or [],
-    ) == target
+    if invoice.get("status") != "open":
+        return False
+    changes = pending.get("subscription_items") or []
+    if StripeBillingProvider._priced_quantities(changes) == target:
+        return True
+    # Stripe can return only the changed items, identified by subscription item ID.
+    original = {item["id"]: item for item in _items(subscription).values()}
+    projected = dict(current_items)
+    seen = set()
+    for change in changes:
+        item_id = change.get("id")
+        source = original.get(item_id)
+        old_price = source["price"]["id"] if source else None
+        price = BillingService._stripe_id(change.get("price")) or old_price
+        quantity = change.get("quantity", source["quantity"] if source else 1)
+        if not price or price in seen or type(quantity) is not int or quantity <= 0:
+            return False
+        if price in projected and price != old_price:
+            return False
+        seen.add(price)
+        if old_price is not None:
+            projected.pop(old_price, None)
+        projected[price] = quantity
+    return bool(changes) and sorted(projected.items()) == target
 
 
 def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapacityChangeRead:
@@ -523,6 +550,16 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
                     payment_behavior="pending_if_incomplete", proration_behavior="always_invoice",
                     expand=["latest_invoice"], idempotency_key=key,
                 )
+            except stripe.CardError as exc:
+                try:
+                    updated = stripe.Subscription.retrieve(sub.id, expand=["latest_invoice"])
+                except stripe.StripeError as read_error:
+                    raise WorkflowError("The subscription change could not be confirmed", 502) from read_error
+                if not _matches_capacity_invoice(
+                    updated, quote["invoice"], after, StripeBillingProvider._priced_quantities(_items(updated).values()),
+                ):
+                    raise WorkflowError("Update your card before trying this purchase again", 402,
+                                        code="capacity_card_declined") from exc
             except stripe.StripeError as exc:
                 raise WorkflowError("The subscription change could not be confirmed", 502) from exc
             if updated.get("id") != sub.id:
@@ -555,3 +592,55 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
             status="applied" if applied else "pending_payment",
             invoice_url=invoice.get("hosted_invoice_url") if invoice_id else None,
         )
+
+
+
+def retry_capacity_payment(tenant_id: UUID, subject: str) -> BillingCapacityChangeRead:
+    with SessionLocal.begin() as db:
+        _, account, _, subscription = _stripe_connection(db, tenant_id, subject, lock=True)
+        invoice = _invoice(subscription)
+        customer_id = account.provider_customer_id
+        recorded_invoice_id = account.pending_provider_invoice_id
+        invoice_id = invoice.get("id")
+        if (
+            account.status == "cancelled" or not customer_id
+            or (recorded_invoice_id != invoice_id and (recorded_invoice_id or not subscription.get("pending_update")))
+            or not _is_capacity_invoice(subscription, invoice)
+            or BillingService._stripe_id(subscription.get("customer")) != customer_id
+        ):
+            raise WorkflowError("No pending add-on invoice for this workspace", 409)
+        if invoice.get("status") == "open":
+            try:
+                customer = stripe.Customer.retrieve(customer_id)
+                method = BillingService._stripe_id((customer.get("invoice_settings") or {}).get("default_payment_method"))
+                if not method:
+                    raise WorkflowError("Update your card before trying this purchase again", 402,
+                                        code="capacity_card_declined")
+                invoice = stripe.Invoice.pay(
+                    invoice_id, payment_method=method,
+                    idempotency_key=f"rubrica-capacity-payment-{invoice_id}-{method}",
+                )
+            except stripe.CardError:
+                return BillingCapacityChangeRead(status="pending_payment", invoice_url=invoice.get("hosted_invoice_url"))
+            except stripe.StripeError as exc:
+                raise WorkflowError("The add-on payment could not be retried", 502) from exc
+        if invoice.get("id") != invoice_id or not _is_capacity_invoice(subscription, invoice):
+            raise WorkflowError("Stripe did not confirm the add-on invoice", 502)
+        if invoice.get("status") == "paid":
+            BillingService._apply_event(db, "invoice.payment_succeeded", invoice, tenant_id)
+            if not recorded_invoice_id:
+                # Older builds could leave a Stripe pending update before the local transaction saved it.
+                try:
+                    refreshed = stripe.Subscription.retrieve(subscription.id)
+                except stripe.StripeError as exc:
+                    raise WorkflowError("The paid add-on invoice could not be synchronized", 502) from exc
+                if (
+                    refreshed.get("id") == subscription.id
+                    and BillingService._stripe_id(refreshed.get("customer")) == customer_id
+                    and not refreshed.get("pending_update")
+                ):
+                    BillingService._apply_event(db, "customer.subscription.updated", refreshed, tenant_id)
+            return BillingCapacityChangeRead(status="applied", invoice_url=invoice.get("hosted_invoice_url"))
+        if invoice.get("status") == "open":
+            return BillingCapacityChangeRead(status="pending_payment", invoice_url=invoice.get("hosted_invoice_url"))
+        raise WorkflowError("No pending add-on invoice for this workspace", 409)

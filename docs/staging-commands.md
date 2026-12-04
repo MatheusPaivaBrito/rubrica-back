@@ -68,5 +68,5 @@ final 0341 depois da primeira fatura paga. Esse cartão recusa a cobrança segui
 
 1. Entre com a conta de teste e cote um assento extra em **Plano e cobrança**.
 2. Confirme a cobrança e verifique que o pagamento fica pendente e a quantidade contratada continua igual.
-3. Abra a fatura no Stripe e pague com o Visa de teste 4242 4242 4242 4242, validade futura e CVC de três dígitos.
-4. Volte ao Rúbrica e confira que o assento entra uma única vez, no workspace que fez a compra.
+3. Clique em **Atualizar cartão** e cadastre o Visa de teste 4242 4242 4242 4242, com validade futura e CVC de três dígitos.
+4. De volta ao Rúbrica, clique em **Tentar pagar a fatura** e confira que o assento entra uma única vez, no workspace que fez a compra.

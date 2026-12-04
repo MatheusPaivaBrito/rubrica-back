@@ -368,6 +368,95 @@ def test_pending_purchase_accepts_both_stripe_price_reference_formats(branch_bil
     assert_addons(case, 6, 20)
 
 
+def test_decline_with_partial_pending_items_can_be_paid_with_a_replacement_card(branch_billing, monkeypatch):
+    case = branch_billing
+    quote = quote_purchase(case)
+    seat = case.sub["items"]["data"][1]
+    pending = {"subscription_items": [{"id": seat["id"], "quantity": 3}]}
+    invoice = purchase_invoice(status="open", hosted_invoice_url="https://invoice.stripe.com/fixture")
+
+    def decline(*args, **kwargs):
+        case.sub.update(latest_invoice=invoice, pending_update=pending)
+        raise stripe.CardError("Card declined", None, "card_declined")
+
+    case.api.purchase.side_effect = decline
+    result = confirm(case, quote)
+    assert (result.status, result.invoice_url) == ("pending_payment", invoice["hosted_invoice_url"])
+    assert_addons(case, 5, 20)
+
+    customer = Mock(return_value={"invoice_settings": {"default_payment_method": "pm_replacement"}})
+    def pay_original(*args, **kwargs):
+        paid = purchase_invoice(amount_paid=300, hosted_invoice_url=invoice["hosted_invoice_url"])
+        seat["quantity"] = 3
+        case.sub.update(latest_invoice=paid, pending_update=None)
+        return paid
+
+    pay = Mock(side_effect=pay_original)
+    monkeypatch.setattr(stripe.Customer, "retrieve", customer)
+    monkeypatch.setattr(stripe.Invoice, "pay", pay)
+    result = capacity.retry_capacity_payment(case.ids["branch_a"], ADMIN)
+    assert result.status == "applied"
+    pay.assert_called_once_with(
+        invoice["id"], payment_method="pm_replacement",
+        idempotency_key=f"rubrica-capacity-payment-{invoice['id']}-pm_replacement",
+    )
+    assert_addons(case, 6, 20)
+    case.api.purchase.assert_called_once()
+    with pytest.raises(WorkflowError) as repeat:
+        capacity.retry_capacity_payment(case.ids["branch_a"], ADMIN)
+    assert repeat.value.status_code == 409
+    pay.assert_called_once()
+
+
+def test_retry_reconciles_a_stripe_update_left_pending_by_an_older_build(branch_billing, monkeypatch):
+    case = branch_billing
+    seat = case.sub["items"]["data"][1]
+    case.sub.update(
+        latest_invoice=purchase_invoice(status="open"),
+        pending_update={"subscription_items": [{"id": seat["id"], "quantity": 3}]},
+    )
+    monkeypatch.setattr(stripe.Customer, "retrieve", Mock(return_value={
+        "invoice_settings": {"default_payment_method": "pm_replacement"},
+    }))
+
+    def pay_original(*args, **kwargs):
+        paid = purchase_invoice(amount_paid=300)
+        seat["quantity"] = 3
+        case.sub.update(latest_invoice=paid, pending_update=None)
+        return paid
+
+    pay = Mock(side_effect=pay_original)
+    monkeypatch.setattr(stripe.Invoice, "pay", pay)
+    assert capacity.retry_capacity_payment(case.ids["branch_a"], ADMIN).status == "applied"
+    assert_addons(case, 6, 20)
+    pay.assert_called_once()
+    case.api.purchase.assert_not_called()
+
+
+def test_retry_does_not_pay_an_unrelated_invoice(branch_billing, monkeypatch):
+    case = branch_billing
+    case.sub.update(
+        latest_invoice=purchase_invoice(status="open", billing_reason="subscription_cycle"),
+        pending_update={"subscription_items": [{"id": "si_seat", "quantity": 3}]},
+    )
+    pay = Mock()
+    monkeypatch.setattr(stripe.Invoice, "pay", pay)
+    with pytest.raises(WorkflowError) as denied:
+        capacity.retry_capacity_payment(case.ids["branch_a"], ADMIN)
+    assert denied.value.status_code == 409
+    pay.assert_not_called()
+
+
+def test_card_decline_without_a_new_invoice_offers_card_recovery(branch_billing):
+    case = branch_billing
+    quote = quote_purchase(case)
+    case.api.purchase.side_effect = stripe.CardError("Card declined", None, "card_declined")
+    with pytest.raises(WorkflowError) as declined:
+        confirm(case, quote)
+    assert (declined.value.status_code, declined.value.code) == (402, "capacity_card_declined")
+    assert_addons(case, 5, 20)
+
+
 def test_purchase_recovers_a_paid_proration_without_resending_after_timeout(branch_billing):
     case = branch_billing
     quote = quote_purchase(case)
