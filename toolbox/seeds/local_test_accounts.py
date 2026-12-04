@@ -502,7 +502,9 @@ def main() -> None:
 
         scenario_workspaces = seed_scenarios(users, workspace_ids=workspace_ids)
         _personal_tenants(users, STAGING_CHECKOUT_ACCOUNTS)
-        seed_stripe_subscriptions((*paid_workspaces, *scenario_workspaces))
+        seed_stripe_subscriptions(
+            (*paid_workspaces, *scenario_workspaces), reset_addons=os.getenv("STAGING_SEED_RESET_ADDONS") == "1",
+        )
     print(
         f"[ok] {len(accounts)} {environment} test accounts are ready "
         "(free, essential, professional 3, team 6, lifetime 3)"

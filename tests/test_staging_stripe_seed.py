@@ -212,13 +212,14 @@ def test_seed_rejects_unavailable_monthly_catalog_before_creating_customer(strip
     assert (client.customer_creates, client.subscription_creates) == (0, 0)
 
 
-def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreated(stripe_fixture):
+@pytest.mark.parametrize("reset_addons", [False, True])
+def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreated(stripe_fixture, reset_addons):
     session, client, workspace = stripe_fixture
     original_id = workspace(TEAM, branch=True)
     seed.seed_stripe_subscriptions((original_id,))
     client.subscription["items"]["data"].extend([
-        {"price": client.get_price("price_seat"), "quantity": 5},
-        {"price": client.get_price("price_document_pack"), "quantity": 20},
+        {"id": "si_seat", "price": client.get_price("price_seat"), "quantity": 5},
+        {"id": "si_docs", "price": client.get_price("price_document_pack"), "quantity": 20},
     ])
 
     with session.begin() as db:
@@ -226,12 +227,25 @@ def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreate
             db.execute(delete(entity))
 
     rebuilt_id = workspace(TEAM, branch=True, workspace_id=original_id)
-    seed.seed_stripe_subscriptions((rebuilt_id,))
+    def update_subscription(subscription_id, params, *, options):
+        assert subscription_id == "sub_fixture"
+        assert params == {
+            "items": [{"id": "si_docs", "deleted": True}, {"id": "si_seat", "deleted": True}],
+            "proration_behavior": "none", "expand": ["latest_invoice"],
+        }
+        assert "idempotency_key" in options
+        client.subscription["items"]["data"] = client.subscription["items"]["data"][:1]
+        return client.subscription
+
+    client.v1.subscriptions.update = Mock(side_effect=update_subscription)
+    seed.seed_stripe_subscriptions((rebuilt_id,), reset_addons=reset_addons)
+    seed.seed_stripe_subscriptions((rebuilt_id,), reset_addons=reset_addons)
+    assert client.v1.subscriptions.update.call_count == int(reset_addons)
     assert (client.customer_creates, client.subscription_creates) == (1, 1)
     with session() as db:
         account = db.scalar(select(BillingAccountEntity))
         assert (account.provider_customer_id, account.provider_subscription_id) == ("cus_fixture", "sub_fixture")
-        assert (account.contracted_seats, account.extra_documents) == (15, 20)
+        assert (account.contracted_seats, account.extra_documents) == ((10, 0) if reset_addons else (15, 20))
 
 
 def test_seed_rejects_unconfigured_items_when_recovering_a_subscription(stripe_fixture):
@@ -284,3 +298,35 @@ def test_declining_card_fixture_starts_with_a_paid_subscription(stripe_fixture, 
     with session() as db:
         assert db.scalar(select(BillingAccountEntity)).status == "active"
         assert db.scalar(select(BillingPaymentEntity)).status == "paid"
+
+
+def test_total_reset_clears_pending_fixture_invoice_and_scheduled_reduction(stripe_fixture):
+    _, client, workspace = stripe_fixture
+    seed.seed_stripe_subscriptions((workspace(TEAM),))
+    original = client.subscription
+    pending = stripe.StripeObject.construct_from({
+        **original,
+        "schedule": "sub_sched_fixture",
+        "pending_update": {"subscription_items": [{"price": "price_seat", "quantity": 5}]},
+        "latest_invoice": {
+            **original.latest_invoice,
+            "id": "in_unpaid_addon",
+            "status": "open",
+            "billing_reason": "subscription_update",
+        },
+    }, "fixture")
+    api = Mock()
+    api.subscriptions.retrieve.return_value = stripe.StripeObject.construct_from({
+        **original, "schedule": "sub_sched_fixture",
+    }, "fixture")
+    api.subscription_schedules.retrieve.return_value = {
+        "livemode": False, "status": "active", "subscription": original.id,
+        "metadata": {"source": seed.REDUCTION_SOURCE},
+    }
+    seed._reset_subscription_addons(api, pending, "price_team", "BRL", TEAM)
+
+    api.invoices.void_invoice.assert_called_once()
+    assert api.invoices.void_invoice.call_args.args == ("in_unpaid_addon",)
+    api.subscription_schedules.release.assert_called_once()
+    assert api.subscription_schedules.release.call_args.args == ("sub_sched_fixture",)
+    api.subscriptions.update.assert_not_called()

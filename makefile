@@ -265,7 +265,7 @@ staging-seed: staging-migrate
 	@set -eu; \
 		ids="$(STAGING_SEED_WORKSPACE_IDS)"; \
 		if [ -s "$$ids" ]; then \
-			$(STAGING_SEED) run --rm --build -e "STAGING_SEED_WORKSPACE_IDS=$$(cat "$$ids")" seed; \
+			$(STAGING_SEED) run --rm --build -e "STAGING_SEED_WORKSPACE_IDS=$$(cat "$$ids")" -e STAGING_SEED_RESET_ADDONS=1 seed; \
 		else \
 			$(STAGING_SEED) run --rm --build seed; \
 		fi

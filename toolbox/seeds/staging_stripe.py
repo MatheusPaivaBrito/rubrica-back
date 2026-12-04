@@ -11,6 +11,7 @@ from core_api.infrastructure.database.connection import SessionLocal
 from core_api.infrastructure.settings import settings
 from core_api.modules.billing.billing_entity import BillingAccountEntity
 from core_api.modules.billing.billing_service import BillingService
+from core_api.modules.billing.capacity_service import REDUCTION_SOURCE
 from core_api.modules.billing.plan_catalog import ESSENTIAL, PROFESSIONAL, TEAM
 from core_api.modules.tenant.tenant_entity import TenantEntity
 
@@ -19,7 +20,7 @@ from toolbox.seeds.local_accounts_catalog import DECLINED_ADDONS_SCENARIO
 SEED_SOURCE = "rubrica_staging_seed"
 
 
-def seed_stripe_subscriptions(workspaces: tuple[UUID, ...]) -> None:
+def seed_stripe_subscriptions(workspaces: tuple[UUID, ...], *, reset_addons: bool = False) -> None:
     if settings.ENVIRONMENT != "staging" or os.getenv("ALLOW_STAGING_TEST_SEED") != "1":
         raise RuntimeError("Stripe fixture subscriptions are exclusive to the staging seed.")
     if settings.BILLING_PROVIDER != "stripe":
@@ -35,7 +36,7 @@ def seed_stripe_subscriptions(workspaces: tuple[UUID, ...]) -> None:
             if not _eligible(tenant, account):
                 continue
             try:
-                _link_subscription(db, client, tenant, account)
+                _link_subscription(db, client, tenant, account, reset_addons=reset_addons)
             except stripe.StripeError as exc:
                 raise RuntimeError(
                     f"Stripe test subscription could not be seeded for {tenant.slug} ({exc.code or type(exc).__name__})."
@@ -85,7 +86,7 @@ def _matches_monthly_items(subscription, price_id: str, currency: str, plan: str
     return not collection.get("has_more") and price_id in seen
 
 
-def _link_subscription(db, client, tenant, account) -> None:
+def _link_subscription(db, client, tenant, account, *, reset_addons: bool) -> None:
     currency = tenant.currency
     plan = account.current_product_code
     price_id = (
@@ -131,7 +132,6 @@ def _link_subscription(db, client, tenant, account) -> None:
         },
         options={"idempotency_key": f"rubrica-staging-seed-subscription-{workspace}"},
     )
-    invoice = subscription.get("latest_invoice") or {}
     subscription_metadata = subscription.get("metadata") or {}
     if (
         subscription.get("livemode") is not False or subscription.get("customer") != customer.id
@@ -139,20 +139,86 @@ def _link_subscription(db, client, tenant, account) -> None:
         or subscription.get("status") != "active"
     ):
         raise RuntimeError(f"No matching active Stripe test subscription was found for {tenant.slug}.")
+    if not _matches_monthly_items(subscription, price_id, currency, plan):
+        raise RuntimeError(f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}.")
+    if reset_addons:
+        subscription = _reset_subscription_addons(client, subscription, price_id, currency, plan)
+    invoice = subscription.get("latest_invoice") or {}
+    if reset_addons and isinstance(invoice, Mapping) and invoice.get("status") == "void":
+        paid = client.invoices.list({"subscription": subscription.id, "status": "paid", "limit": 1}).data
+        invoice = paid[0] if paid else {}
     if not isinstance(invoice, Mapping) or (
         invoice.get("livemode") is not False
-        or invoice.get("status") != "paid" or BillingService._invoice_subscription_id(invoice) != subscription.id
-        or BillingService._stripe_id(invoice.get("customer")) != customer.id or invoice.get("currency") != currency.lower()
+        or invoice.get("status") != "paid" or not _invoice_belongs_to_subscription(invoice, subscription)
+        or invoice.get("currency") != currency.lower()
         or type(invoice.get("amount_paid")) is not int or invoice["amount_paid"] <= 0
     ):
         raise RuntimeError(f"No matching paid Stripe test invoice was found for {tenant.slug}.")
-    if not _matches_monthly_items(subscription, price_id, currency, plan):
-        raise RuntimeError(f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}.")
     if tenant.slug == f"staging-cenario-{DECLINED_ADDONS_SCENARIO}":
         _set_declining_card(client, customer.id, subscription)
     BillingService._apply_event(db, "customer.subscription.created", subscription, tenant.id)
     BillingService._apply_event(db, "invoice.payment_succeeded", invoice, tenant.id)
 
+
+
+def _invoice_belongs_to_subscription(invoice, subscription) -> bool:
+    return (
+        BillingService._invoice_subscription_id(invoice) == subscription.id
+        and BillingService._stripe_id(invoice.get("customer")) == subscription.get("customer")
+    )
+
+
+def _reset_subscription_addons(client, subscription, base_price: str, currency: str, plan: str):
+    key = f"rubrica-staging-reset-addons-{subscription.id}"
+    if subscription.get("pending_update"):
+        invoice = subscription.get("latest_invoice") or {}
+        if (
+            invoice.get("livemode") is not False or invoice.get("status") != "open"
+            or invoice.get("billing_reason") != "subscription_update"
+            or not _invoice_belongs_to_subscription(invoice, subscription)
+        ):
+            raise RuntimeError("The staging seed refused to void an unverified Stripe invoice.")
+        client.invoices.void_invoice(invoice.id, options={"idempotency_key": f"{key}-void-{invoice.id}"})
+        refreshed = client.subscriptions.retrieve(subscription.id, {"expand": ["latest_invoice"]})
+        if (
+            refreshed.id != subscription.id or refreshed.get("livemode") is not False
+            or refreshed.get("customer") != subscription.get("customer") or refreshed.get("pending_update")
+            or not _matches_monthly_items(refreshed, base_price, currency, plan)
+        ):
+            raise RuntimeError("Stripe has not cleared the pending staging subscription update.")
+        subscription = refreshed
+    if schedule_id := BillingService._stripe_id(subscription.get("schedule")):
+        schedule = client.subscription_schedules.retrieve(schedule_id)
+        if (
+            schedule.get("livemode") is not False or schedule.get("status") != "active"
+            or BillingService._stripe_id(schedule.get("subscription")) != subscription.id
+            or (schedule.get("metadata") or {}).get("source") != REDUCTION_SOURCE
+        ):
+            raise RuntimeError("The staging seed refused to release an unverified Stripe schedule.")
+        client.subscription_schedules.release(schedule_id, options={"idempotency_key": f"{key}-release-{schedule_id}"})
+    items = (subscription.get("items") or {}).get("data") or []
+    addons = [item for item in items if (item.get("price") or {}).get("id") != base_price]
+    if not addons:
+        return subscription
+    if any(not item.get("id") for item in addons):
+        raise RuntimeError("Stripe did not return the staging add-on item IDs.")
+    addon_ids = sorted(item["id"] for item in addons)
+    updated = client.subscriptions.update(
+        subscription.id, {
+            "items": [{"id": item_id, "deleted": True} for item_id in addon_ids],
+            "proration_behavior": "none", "expand": ["latest_invoice"],
+        },
+        options={"idempotency_key": f"{key}-remove-{'-'.join(addon_ids)}"},
+    )
+    remaining = (updated.get("items") or {}).get("data") or []
+    if (
+        updated.id != subscription.id or updated.get("livemode") is not False or updated.get("pending_update")
+        or updated.get("customer") != subscription.get("customer") or updated.get("status") != "active"
+        or (updated.get("items") or {}).get("has_more") or len(remaining) != 1 or (remaining[0].get("price") or {}).get("id") != base_price
+        or remaining[0].get("quantity") != 1
+    ):
+        raise RuntimeError("Stripe did not confirm the staging add-on reset.")
+    return updated
 
 
 def _set_declining_card(client, customer_id: str, subscription) -> None:
