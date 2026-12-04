@@ -50,6 +50,25 @@ PAID_BUSINESSES = (
 ESSENTIAL_EMAIL = "local.essencial@example.local"
 
 
+def _owns_business_fixture(db, tenant: TenantEntity, admin_email: str, *, admin_id: UUID | None = None) -> bool:
+    if tenant.registration_verification_status == "development_fixture":
+        return True
+    # Stripe updates the verification status of existing fixtures through its webhooks.
+    if tenant.kind != "business" or tenant.registration_source != "stripe" or tenant.deleted_at is not None:
+        return False
+    identity = (
+        TenantMemberEntity.auth_user_uuid == admin_id if admin_id is not None
+        else TenantMemberEntity.auth_user_uuid.is_not(None)
+    )
+    return db.scalar(select(TenantMemberEntity.id).where(
+        TenantMemberEntity.tenant_id == tenant.id,
+        TenantMemberEntity.auth_user_id == admin_email,
+        TenantMemberEntity.role == "admin",
+        TenantMemberEntity.deleted_at.is_(None),
+        identity,
+    ).limit(1)) is not None
+
+
 def _stripe_workspace_ids() -> dict[str, str]:
     """Capture fixture UUIDs used by the Stripe customer lookup before a reset."""
     if require_test_environment() != "staging":
@@ -70,14 +89,11 @@ def _stripe_workspace_ids() -> dict[str, str]:
         )).one_or_none()
         if essential:
             ids[ESSENTIAL_EMAIL] = str(essential)
-        for _, cnpj, _, _ in PAID_BUSINESSES:
+        for members, cnpj, _, _ in PAID_BUSINESSES:
             _, lookup, _ = protect_cnpj(cnpj)
-            tenant_id = db.scalar(select(TenantEntity.id).where(
-                TenantEntity.registration_lookup_hmac == lookup,
-                TenantEntity.registration_verification_status == "development_fixture",
-            ))
-            if tenant_id:
-                ids[cnpj] = str(tenant_id)
+            tenant = db.scalar(select(TenantEntity).where(TenantEntity.registration_lookup_hmac == lookup))
+            if tenant and _owns_business_fixture(db, tenant, members[0][0]):
+                ids[cnpj] = str(tenant.id)
         for slug, tenant_id in db.execute(select(TenantEntity.slug, TenantEntity.id).where(
             TenantEntity.registration_source == "staging_scenario",
             TenantEntity.slug.startswith("staging-cenario-"),
@@ -254,8 +270,9 @@ def _business_tenant(users: dict[str, UUID], accounts, cnpj: str, name: str, pro
             _set_plan(billing, product)
             database.add(billing)
         else:
-            if tenant.registration_verification_status != "development_fixture":
-                raise RuntimeError("Refusing to modify a tenant not owned by the local seed")
+            admin_email = accounts[0][0]
+            if not _owns_business_fixture(database, tenant, admin_email, admin_id=users[admin_email]):
+                raise RuntimeError(f"Refusing to modify a tenant not owned by the local seed for {name}")
             # Upgrade the original local fixture (previously lifetime) once.
             billing = database.scalar(select(BillingAccountEntity).where(BillingAccountEntity.tenant_id == tenant.id))
             if (tenant.registration_verification_status == "development_fixture"

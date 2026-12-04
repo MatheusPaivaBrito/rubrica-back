@@ -175,9 +175,25 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
         ]
         return users, (essential, *businesses)
 
-    _, original_ids = provision({})
+    users, original_ids = provision({})
+    team_id = original_ids[-1]
+    with session.begin() as db:
+        team = db.get(seed.TenantEntity, team_id)
+        team.registration_source = "stripe"
+        team.registration_verification_status = "stripe_cnpj_required"
+        billing = db.scalar(select(seed.BillingAccountEntity).filter_by(tenant_id=team_id))
+        billing.provider = "stripe"
+        billing.provider_subscription_id = "sub_team_fixture"
+    members, cnpj, name, plan = seed.PAID_BUSINESSES[-1]
+    assert seed._business_tenant(users, members, cnpj, name, plan, staging=True) == team_id
+    with session() as db:
+        assert db.get(seed.TenantEntity, team_id).registration_verification_status == "stripe_cnpj_required"
+        assert db.scalar(select(seed.BillingAccountEntity).filter_by(tenant_id=team_id)).provider_subscription_id == "sub_team_fixture"
     captured = seed._stripe_workspace_ids()
     assert set(captured.values()) == {str(value) for value in original_ids}
+    with pytest.raises(RuntimeError, match="not owned by the local seed"):
+        seed._business_tenant(users | {members[0][0]: uuid4()}, members, cnpj, name, plan, staging=True)
+
     for entity in reversed(entities):
         entity.__table__.drop(engine)
     for entity in entities:
