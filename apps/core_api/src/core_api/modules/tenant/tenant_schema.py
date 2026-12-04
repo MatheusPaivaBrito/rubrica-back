@@ -145,7 +145,9 @@ class TenantMemberRead(BaseModel):
     status: str
     joined_at: datetime | None = None
     document_scope: Literal["legacy", "own", "all", "since_joined"] = "own"
-    sign_company_only: bool = False
+    sign_company_only: bool = True
+    document_limit: int | None = None
+    show_workspace_quota: bool = False
     stamp_access: Literal["default", "placement", "configure"] = "placement"
     edit_request_logo: bool = False
     edit_branch_logo: bool = False
@@ -195,7 +197,13 @@ class TenantSeatRosterUpdate(BaseModel):
         return value
 
 
+class MemberDocumentQuotaUpdate(BaseModel):
+    limit: int | None = Field(default=None, ge=0, le=1_000_000, strict=True)
+    show_workspace_quota: bool
+
+
 class TenantMemberRoleUpdate(BaseModel):
+    document_quota: MemberDocumentQuotaUpdate | None = None
     role: Literal["admin", "member", "auditor"]
     document_scope: Literal["own", "all", "since_joined"] | None = None
     sign_company_only: bool | None = None

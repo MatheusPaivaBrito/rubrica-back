@@ -2727,6 +2727,7 @@ def test_qa_upl_04_open_request_preserves_pdf_against_in_flight_version(storage_
         db.add(SignerEntity(
             signature_request_id=request.id, auth_user_id=case.member, name="QA signer", email=case.member,
             signing_token_hash=uuid4().hex, token_expires_at=request.expires_at, status="pending",
+            signature_mode="serpro_timestamp",
         ))
     put = case.storage.put
 
@@ -2834,6 +2835,7 @@ def test_qa_upl_13_open_request_waits_for_an_uncommitted_version(storage_workspa
         db.add(SignerEntity(
             signature_request_id=request.id, auth_user_id=case.member, name="QA signer", email=case.member,
             signing_token_hash=uuid4().hex, token_expires_at=request.expires_at, status="pending",
+            signature_mode="serpro_timestamp",
         ))
     uploaded, release = Event(), Event()
     opening_backend = Queue()
@@ -3841,13 +3843,13 @@ def test_qa1000_existing_request_management_requires_a_current_write_role(
         assert not stored.stamp_placements
         retained = db.scalars(select(SignerEntity).filter_by(signature_request_id=request.id)).one()
         assert retained.id == signer.id and retained.link_revoked_at is None
-        assert retained.signature_mode == SignatureMode.EVIDENCE.value
+        assert retained.signature_mode == signer.signature_mode.value
     if action == "save stamps":
         configuration = StampConfiguration(placements=[StampPosition(page=1, x=0.3, y=0.3, signer_id=signer.id)])
         saved = case.workflow.save_stamp_configuration(request.id, case.owner, configuration)
         assert saved == case.workflow.stamp_configuration(request.id, case.owner)
         assert saved.placements == configuration.placements
-        assert saved.signer_signature_modes == {}
+        assert saved.signer_signature_modes == {signer.id: signer.signature_mode.value}
     assert case.workflow.cancel_request(request.id, case.owner).status == RequestStatus.CANCELLED
 
 
@@ -4042,7 +4044,7 @@ def test_stamp_controls_follow_the_draft_workspace_and_its_emitter(representativ
         )):
             member.status = "suspended"
     assert case.as_user(case.owner, lookup, case.request.id, case.owner).model_dump() == {
-        "signature_modes": ["evidence", "serpro_timestamp", "serproid"], "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": True,
+        "signature_modes": ["serpro_timestamp", "serproid"], "placement": True, "branding": False, "manage_branding": False, "edit_request_logo": False, "self_personal_signer": False,
     }
 
     with SessionLocal.begin() as db:
@@ -4061,8 +4063,9 @@ def test_restricted_member_cannot_be_added_as_a_personal_signer(representative_d
             case.add_signer(case.request.id, SignerCreate(name="Different Name", email=case.member.upper()), actor)
         assert denied.value.status_code == 403
     own = case.as_user(case.member, case.workflow.add_self_signer, case.request.id, case.member, "pt-BR")
-    assert own.allow_workspace_choice
-    assert own.participant_role == "personal_signer"
+    assert not own.allow_workspace_choice
+    assert own.participant_role == "company_representative"
+    assert own.represented_tenant_id == case.tenant_id
 
     external = case.add_signer(
         case.request.id, SignerCreate(name="Cliente", email="customer@example.test"), case.member,
@@ -4072,7 +4075,7 @@ def test_restricted_member_cannot_be_added_as_a_personal_signer(representative_d
 
 
 @pytest.mark.parametrize("company_only", [False, True])
-def test_member_invitation_offers_only_the_issuing_company(representative_draft, monkeypatch, company_only):
+def test_company_invitation_locks_the_issuer_even_when_personal_signing_is_permitted(representative_draft, monkeypatch, company_only):
     case = representative_draft
     monkeypatch.setattr(
         "core_api.modules.signature_request.database_workflow_service.send_signature_invitation", lambda **_kwargs: None,
@@ -4081,13 +4084,44 @@ def test_member_invitation_offers_only_the_issuing_company(representative_draft,
         _qa_membership(db, case.tenant_id, case.member).sign_company_only = company_only
     payload = _representative_payload(case, case.member_id).model_copy(update={"allow_workspace_choice": True})
     signer = case.add_signer(case.request.id, payload, case.owner)
-    assert signer.allow_workspace_choice and signer.represented_tenant_id is None
+    assert not signer.allow_workspace_choice and signer.represented_tenant_id == case.tenant_id
     case.as_user(case.owner, case.workflow.open_request, case.request.id, case.owner)
     link = case.as_user(case.owner, case.workflow.create_signing_link, case.request.id, case.owner)
     token = urlsplit(link.signing_url).path.rsplit("/", 1)[1]
     context = case.as_user(case.member, case.workflow.signing_context, token, case.member)
-    assert context.can_sign_personally is not company_only
-    assert {item["tenant_id"] for item in context.representation_options} == {str(case.tenant_id)}
+    assert not context.can_sign_personally
+    assert not context.representation_options
+    assert context.signer.represented_tenant_id == case.tenant_id
+
+
+def test_business_member_requires_personal_permission_and_workspace(representative_draft):
+    case = representative_draft
+    payload = SignerCreate(
+        name="Registered Representative", email=case.member, participant_role="personal_signer",
+    )
+    assert not next(item for item in case.options(case.request.id, case.owner) if item.email == case.member).can_sign_personally
+    with SessionLocal.begin() as db:
+        _qa_membership(db, case.tenant_id, case.member).sign_company_only = False
+    with pytest.raises(WorkflowError) as denied:
+        case.add_signer(case.request.id, payload, case.owner)
+    assert denied.value.status_code == 403
+
+    personal_id = uuid4()
+    with SessionLocal.begin() as db:
+        db.add(TenantEntity(id=personal_id, name="QA personal space", slug=f"qa-{personal_id}", kind="personal"))
+        db.flush()
+        db.add(TenantMemberEntity(
+            tenant_id=personal_id, auth_user_id=case.member, auth_user_uuid=case.member_user_id,
+            role="admin", status="active",
+        ))
+    assert next(item for item in case.options(case.request.id, case.owner) if item.email == case.member).can_sign_personally
+    signer = case.add_signer(case.request.id, payload, case.owner)
+    assert signer.participant_role == "personal_signer"
+    assert signer.represented_tenant_id is None and not signer.allow_workspace_choice
+    assert all(item.email != case.member for item in case.options(case.request.id, case.owner))
+    with pytest.raises(WorkflowError) as duplicate:
+        case.add_signer(case.request.id, _representative_payload(case, case.member_id), case.owner)
+    assert duplicate.value.status_code == 409
 
 
 def test_self_signer_uses_registered_identity_and_prevents_duplicates(representative_draft):
@@ -4095,7 +4129,7 @@ def test_self_signer_uses_registered_identity_and_prevents_duplicates(representa
     assert case.as_user(case.owner, case.workflow.stamp_capabilities, case.request.id, case.owner).self_personal_signer
     signer = case.as_user(case.owner, case.workflow.add_self_signer, case.request.id, case.owner, "pt-BR")
     assert (signer.name, signer.email, signer.participant_role) == (
-        "Registered Representative", case.owner, "personal_signer",
+        "Registered Representative", case.owner, "company_representative",
     )
     with pytest.raises(WorkflowError) as denied:
         case.as_user(case.owner, case.workflow.add_self_signer, case.request.id, case.owner, "pt-BR")
@@ -4255,9 +4289,9 @@ def test_first_personal_draft_offers_self_signer_without_history(storage_workspa
     assert options.branding is can_customize
     assert options.manage_branding is can_customize
     assert not options.edit_request_logo
-    expected_modes = [SignatureMode.EVIDENCE]
-    if product != "free":
-        expected_modes += [SignatureMode.SERPRO_TIMESTAMP, SignatureMode.SERPROID]
+    expected_modes = [SignatureMode.EVIDENCE] if product == "free" else [
+        SignatureMode.SERPRO_TIMESTAMP, SignatureMode.SERPROID,
+    ]
     assert options.signature_modes == expected_modes
     signer = _as_signer_workspace_user(case, case.owner, case.workflow.add_self_signer, request.id, case.owner, "pt-BR")
     assert signer.name == "Titular" and signer.email == case.owner
@@ -4605,7 +4639,8 @@ def test_price_preview_route_restricts_stripe_catalog_to_workspace_admins(storag
 
 
 @pytest.mark.parametrize("admin", [True, False])
-def test_only_workspace_admin_can_switch_a_paid_signer_to_evidence(representative_draft, admin):
+@pytest.mark.parametrize("country", ["BR", "JP"])
+def test_signature_mode_changes_follow_the_workspace_country(representative_draft, admin, country):
     from core_api.modules.signature_request.workflow_schema import SignatureMode, StampConfiguration
 
     case = representative_draft
@@ -4618,26 +4653,31 @@ def test_only_workspace_admin_can_switch_a_paid_signer_to_evidence(representativ
 
     assert change(SignatureMode.SERPRO_TIMESTAMP).signature_mode == SignatureMode.SERPRO_TIMESTAMP
     case.as_user(actor, case.workflow.save_stamp_configuration, case.request.id, actor, StampConfiguration())
-    if admin:
+    if country == "JP":
+        with SessionLocal.begin() as db:
+            db.get(TenantEntity, case.tenant_id).country_code = country
         assert change(SignatureMode.EVIDENCE).signature_mode == SignatureMode.EVIDENCE
+        rejected = SignatureMode.SERPRO_TIMESTAMP
+        expected = SignatureMode.EVIDENCE
     else:
-        with pytest.raises(WorkflowError) as denied:
-            change(SignatureMode.EVIDENCE)
-        assert denied.value.status_code == 403
+        rejected = SignatureMode.EVIDENCE
+        expected = SignatureMode.SERPRO_TIMESTAMP
+    with pytest.raises(WorkflowError) as denied:
+        change(rejected)
+    assert denied.value.status_code == 403
     with SessionLocal() as db:
-        expected = SignatureMode.EVIDENCE if admin else SignatureMode.SERPRO_TIMESTAMP
         assert db.get(SignerEntity, signer.id).signature_mode == expected.value
 
 
 @pytest.mark.parametrize(("country", "plan", "status", "document", "expected"), [
     ("BR", "rubrica_team", "active", "BR_CPF", "serpro_timestamp"),
     ("BR", "rubrica_team", "active", "BR_CNPJ", "serpro_timestamp"),
-    ("BR", "rubrica_team", "active", "PASSPORT", "evidence"),
-    ("BR", "rubrica_team", "pending", None, "evidence"),
+    ("BR", "rubrica_team", "active", "PASSPORT", "serpro_timestamp"),
+    ("BR", "rubrica_team", "pending", None, "serpro_timestamp"),
     ("JP", "rubrica_team", "active", "BR_CPF", "evidence"),
     ("BR", None, "active", "BR_CPF", "evidence"),
 ])
-def test_new_signer_defaults_to_timestamp_only_with_brazilian_identity_and_entitlement(
+def test_new_signer_defaults_to_timestamp_for_brazilian_workspace_with_entitlement(
     representative_draft, monkeypatch, country, plan, status, document, expected,
 ):
     case = representative_draft
@@ -4752,56 +4792,64 @@ def signing_representation(extended_signing_round):
     return round_, companies
 
 
-def test_external_signer_can_represent_only_an_authorized_company_after_issuer_opt_in(signing_representation):
-    round_, (north, south, audit) = signing_representation
+def test_open_personal_invitation_cannot_switch_to_any_company(signing_representation):
+    round_, companies = signing_representation
     workflow = round_.case.workflow
     assert not workflow.signing_context(round_.token, round_.first).representation_options
-    with pytest.raises(WorkflowError) as fixed:
-        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=north)
-    assert fixed.value.status_code == 403
-    workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
-    context = workflow.signing_context(round_.token, round_.first)
-    assert {str(option["tenant_id"]) for option in context.representation_options} == {str(north), str(south)}
-    assert context.can_sign_personally
-    with pytest.raises(WorkflowError) as ineligible:
-        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=audit)
-    assert ineligible.value.status_code == 403
-    assert _extended_signature_rows(round_) == ([], [], 0)
-    result = workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=south)
-    assert result.represented_tenant_id == south
-    _, signatures, used = _extended_signature_rows(round_)
-    assert len(signatures) == used == 1
-    assert signatures[0].evidence_json["represented_tenant_id"] == str(south)
-    assert signatures[0].evidence_json["stamp_customization"]["logo_png_data_url"] == round_.company_logo
-    with SessionLocal() as db:
-        assert db.scalar(select(BillingAccountEntity.signatures_used).filter_by(tenant_id=south)) == 0
-
-
-def test_external_signer_cannot_confirm_stale_representation_and_can_sign_personally(signing_representation):
-    round_, (north, _, _) = signing_representation
-    workflow = round_.case.workflow
-    workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
-    assert workflow.signing_context(round_.token, round_.first).representation_options
-    with SessionLocal.begin() as db:
-        _qa_membership(db, north, round_.first).status = "offboarded"
-    with pytest.raises(WorkflowError) as revoked:
-        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=north)
-    assert revoked.value.code == "representation_unavailable"
+    with pytest.raises(WorkflowError) as frozen:
+        workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
+    assert frozen.value.status_code == 409
+    for company in companies:
+        with pytest.raises(WorkflowError) as denied:
+            workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=company)
+        assert denied.value.status_code == 403
     assert _extended_signature_rows(round_) == ([], [], 0)
     result = workflow.sign(round_.token, round_.first, True, round_.stamp)
     assert result.represented_tenant_id is None
     _, signatures, used = _extended_signature_rows(round_)
     assert len(signatures) == used == 1
     assert signatures[0].evidence_json["stamp_identity_bound"] is True
-    assert not signatures[0].evidence_json.get("represented_tenant_id")
     assert signatures[0].evidence_json["stamp_customization"]["logo_png_data_url"] is None
 
 
-def test_external_representation_revoked_during_pdf_write_can_retry_personally(signing_representation, monkeypatch):
+def _fixed_company_invitation(round_, company):
+    with SessionLocal.begin() as db:
+        signer = db.get(SignerEntity, round_.signers[0].id)
+        signer.participant_role = "company_representative"
+        signer.represented_tenant_id = company
+        signer.representation_snapshot = tenant_service.issuer_snapshot(db.get(TenantEntity, company))
+
+
+def test_fixed_company_invitation_does_not_fall_back_to_personal(signing_representation):
+    round_, (north, south, _) = signing_representation
+    workflow = round_.case.workflow
+    _fixed_company_invitation(round_, north)
+    with SessionLocal.begin() as db:
+        _qa_membership(db, north, round_.first).status = "offboarded"
+    with pytest.raises(WorkflowError) as revoked:
+        workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert revoked.value.code == "representation_unavailable"
+    with pytest.raises(WorkflowError) as another_company:
+        workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=south)
+    assert another_company.value.status_code == 403
+    assert _extended_signature_rows(round_) == ([], [], 0)
+    with SessionLocal.begin() as db:
+        _qa_membership(db, north, round_.first).status = "active"
+    result = workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert result.represented_tenant_id == north
+    _, signatures, used = _extended_signature_rows(round_)
+    assert len(signatures) == used == 1
+    assert signatures[0].evidence_json["represented_tenant_id"] == str(north)
+    assert signatures[0].evidence_json["stamp_customization"]["logo_png_data_url"] == round_.company_logo
+    with SessionLocal() as db:
+        assert db.scalar(select(BillingAccountEntity.signatures_used).filter_by(tenant_id=north)) == 0
+
+
+def test_fixed_representation_revoked_during_pdf_write_blocks_retry(signing_representation, monkeypatch):
     round_, (north, _, _) = signing_representation
     workflow = round_.case.workflow
     storage = round_.case.storage
-    workflow.update_signer_workspace_choice(round_.request.id, round_.signers[0].id, round_.case.owner, True)
+    _fixed_company_invitation(round_, north)
     put = storage.put
 
     def write_and_revoke(*args, **kwargs):
@@ -4816,15 +4864,12 @@ def test_external_representation_revoked_during_pdf_write_can_retry_personally(s
             workflow.sign(round_.token, round_.first, True, round_.stamp, represented_tenant_id=north)
     assert revoked.value.code == "representation_unavailable"
     operations, signatures, used = _extended_signature_rows(round_)
-    assert signatures == [] and used == 0
-    assert len(operations) == 1
-    old_operation = operations[0].id
-
-    workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert signatures == [] and used == 0 and len(operations) == 1
+    with pytest.raises(WorkflowError) as retry:
+        workflow.sign(round_.token, round_.first, True, round_.stamp)
+    assert retry.value.code == "representation_unavailable"
     operations, signatures, used = _extended_signature_rows(round_)
-    assert len(operations) == len(signatures) == used == 1
-    assert operations[0].id != old_operation
-    assert signatures[0].evidence_json["represented_tenant_id"] is None
+    assert signatures == [] and used == 0 and len(operations) == 1
 
 
 def test_dashboard_scopes_documents_and_requests_even_when_account_administers_both(storage_workspaces, monkeypatch):
@@ -4948,8 +4993,9 @@ def test_batch_stamp_configuration_rejects_evidence_mode_override(configured_sta
     assert unchanged.signer_signature_modes[first] == SignatureMode.SERPRO_TIMESTAMP
     assert unchanged.placements == draft.saved.placements
     assert unchanged.signer_customizations == draft.saved.signer_customizations
-    allowed = case.as_user(
-        case.owner, case.workflow.update_signer_signature_mode,
-        request, first, case.owner, SignatureMode.EVIDENCE,
-    )
-    assert allowed.signature_mode == SignatureMode.EVIDENCE
+    with pytest.raises(WorkflowError) as denied:
+        case.as_user(
+            case.owner, case.workflow.update_signer_signature_mode,
+            request, first, case.owner, SignatureMode.EVIDENCE,
+        )
+    assert denied.value.status_code == 403

@@ -150,10 +150,7 @@ class DatabaseSignatureWorkflowService:
                 )
                 if tenant is None:
                     raise WorkflowError("Tenant not found", 404)
-                tenant_service.require_role(
-                    db, tenant.id, payload.created_by, {"admin", "member"}
-                )
-                billing_service.consume_document(db, tenant.id)
+                billing_service.consume_document(db, tenant.id, payload.created_by)
                 item = DocumentEntity(id=document_id, **payload.model_dump(), tenant_id=tenant.id, storage_key=key, sha256=digest, version=1, status=DocumentStatus.READY.value)
                 db.add(item)
                 db.flush()
@@ -523,24 +520,45 @@ class DatabaseSignatureWorkflowService:
                 SignerEntity.deleted_at.is_(None),
             ).exists()
             members = [
-                (member.id, member.tenant_id, member.auth_user_uuid, member.auth_user_id)
+                (
+                    member.id, member.tenant_id, member.auth_user_uuid, member.auth_user_id,
+                    not member.sign_company_only and self._has_personal_workspace(db, member.auth_user_uuid, member.auth_user_id),
+                )
                 for member in db.scalars(self._representatives(tenant.id).where(
                     TenantMemberEntity.auth_user_uuid.is_not(None), ~already_added,
                 ).order_by(TenantMemberEntity.auth_user_id))
             ]
-        profiles = resolve_signing_profiles([user_id for _, _, user_id, _ in members])
+        profiles = resolve_signing_profiles([user_id for _, _, user_id, _, _ in members])
         options = []
-        for member_id, tenant_id, user_id, email in members:
+        for member_id, tenant_id, user_id, email, personal in members:
             profile = profiles.get(user_id)
             if profile is not None and profile[0].lower() == email.lower():
                 options.append(SignerRepresentativeRead(
-                    member_id=member_id, tenant_id=tenant_id, email=email,
+                    member_id=member_id, tenant_id=tenant_id, email=email, can_sign_personally=personal,
                     name=(profile[1] or email).strip()[:180] or email[:180],
                 ))
         return options
 
     @staticmethod
-    def _personal_signer_restricted(
+    def _has_personal_workspace(db, user_id: UUID | None, email: str) -> bool:
+        identity = (TenantMemberEntity.auth_user_uuid == user_id) if user_id else (
+            (TenantMemberEntity.auth_user_uuid.is_(None)) & (func.lower(TenantMemberEntity.auth_user_id) == email.lower())
+        )
+        return db.scalar(select(TenantEntity.id).join(
+            TenantMemberEntity, TenantMemberEntity.tenant_id == TenantEntity.id,
+        ).where(
+            TenantEntity.kind == "personal",
+            TenantEntity.status == "active",
+            TenantEntity.deleted_at.is_(None),
+            TenantEntity.workspace_closed_at.is_(None),
+            TenantMemberEntity.role == "admin",
+            TenantMemberEntity.status == "active",
+            TenantMemberEntity.deleted_at.is_(None),
+            identity,
+        ).limit(1)) is not None
+
+    @classmethod
+    def _personal_signer_restricted(cls,
         db, tenant: TenantEntity, email: str, *, user_id: UUID | None = None, lock: bool = False,
     ) -> bool:
         if tenant.kind != "business":
@@ -548,13 +566,16 @@ class DatabaseSignatureWorkflowService:
         match = func.lower(TenantMemberEntity.auth_user_id) == email
         if user_id is not None:
             match = or_(match, TenantMemberEntity.auth_user_uuid == user_id)
-        query = select(TenantMemberEntity.sign_company_only).where(
+        query = select(TenantMemberEntity).where(
             TenantMemberEntity.tenant_id == tenant.id,
             TenantMemberEntity.deleted_at.is_(None),
             TenantMemberEntity.status == "active",
             match,
         )
-        return any(db.scalars(query.with_for_update() if lock else query))
+        return any(
+            member.sign_company_only or not cls._has_personal_workspace(db, member.auth_user_uuid or user_id, email)
+            for member in db.scalars(query.with_for_update() if lock else query)
+        )
 
     def add_self_signer(self, request_id: UUID, actor_id: str, preferred_locale: str) -> SignerRead:
         context = active_auth_context()
@@ -585,17 +606,20 @@ class DatabaseSignatureWorkflowService:
             tenant = db.get(TenantEntity, document.tenant_id)
             if tenant is None:
                 raise WorkflowError("Tenant not found", 404)
-            self_company_choice = self_signup and tenant.kind == "business" and billing_service.business_features_enabled(db, tenant.id)
-            if payload.participant_role in {ParticipantRole.EXTERNAL_SIGNER, ParticipantRole.PERSONAL_SIGNER} and not (payload.allow_workspace_choice or self_company_choice):
+            role = payload.participant_role
+            represented_tenant_id = payload.represented_tenant_id
+            if self_signup and tenant.kind == "business":
+                role, represented_tenant_id = ParticipantRole.COMPANY_REPRESENTATIVE, tenant.id
+            if role in {ParticipantRole.EXTERNAL_SIGNER, ParticipantRole.PERSONAL_SIGNER}:
                 context = active_auth_context()
                 user_id = UUID(context.user_id) if context and context.user_id and context.subject.lower() == email else None
                 if self._personal_signer_restricted(db, tenant, email, user_id=user_id, lock=True):
-                    raise WorkflowError("This member can only sign as a representative of the workspace company", 403)
+                    raise WorkflowError("Personal signing requires permission and an active personal workspace", 403)
             representation_snapshot = None
-            if payload.participant_role == ParticipantRole.CORPORATE_SEAL:
+            if role == ParticipantRole.CORPORATE_SEAL:
                 raise WorkflowError("Corporate seal requires a configured organizational credential provider", 409)
-            if payload.participant_role == ParticipantRole.COMPANY_REPRESENTATIVE:
-                if payload.represented_tenant_id != document.tenant_id:
+            if role == ParticipantRole.COMPANY_REPRESENTATIVE:
+                if represented_tenant_id != document.tenant_id:
                     raise WorkflowError("The represented company must be the document tenant", 422)
                 if tenant.kind != "business":
                     raise WorkflowError("Company representation requires a business tenant", 409)
@@ -624,8 +648,7 @@ class DatabaseSignatureWorkflowService:
                     "authorization_status": "active_membership",
                     "authorized_at": DateTimeService.utc_now().isoformat(),
                 }
-            flexible_member = payload.representative_member_id is not None and payload.allow_workspace_choice
-            mode = self._default_signer_mode(db, tenant, email)
+            mode = self._default_signer_mode(db, tenant)
             item = SignerEntity(
                 signature_request_id=request.id,
                 auth_user_id=email,
@@ -635,11 +658,11 @@ class DatabaseSignatureWorkflowService:
                 signing_token_hash=sha256(token.encode()).hexdigest(),
                 token_expires_at=DateTimeService.utc_now() + timedelta(seconds=payload.token_ttl_seconds),
                 signature_mode=mode.value,
-                allow_workspace_choice=payload.allow_workspace_choice or self_company_choice,
+                allow_workspace_choice=False,
                 status=SignerStatus.PENDING.value,
-                participant_role=ParticipantRole.PERSONAL_SIGNER.value if flexible_member else payload.participant_role.value,
-                represented_tenant_id=None if flexible_member else payload.represented_tenant_id,
-                representation_snapshot=None if flexible_member else representation_snapshot,
+                participant_role=role.value,
+                represented_tenant_id=represented_tenant_id,
+                representation_snapshot=representation_snapshot,
             )
             db.add(item)
             try:
@@ -650,21 +673,22 @@ class DatabaseSignatureWorkflowService:
             return self._signer_read(item)
 
     @staticmethod
-    def _default_signer_mode(db, tenant: TenantEntity, email: str) -> SignatureMode:
-        if tenant.country_code != "BR" or not billing_service.signature_mode_enabled(
+    def _signer_mode_available(db, tenant_id: UUID, mode: str) -> bool:
+        tenant = db.get(TenantEntity, tenant_id)
+        country = tenant.country_code if tenant else None
+        if country:
+            if country != "BR":
+                return mode == SignatureMode.EVIDENCE.value and billing_service.signature_mode_enabled(db, tenant_id, mode)
+            if mode == SignatureMode.EVIDENCE.value and billing_service.signature_mode_enabled(
+                db, tenant_id, SignatureMode.SERPRO_TIMESTAMP.value,
+            ):
+                return False
+        return billing_service.signature_mode_enabled(db, tenant_id, mode)
+
+    @staticmethod
+    def _default_signer_mode(db, tenant: TenantEntity) -> SignatureMode:
+        if tenant.country_code == "BR" and billing_service.signature_mode_enabled(
             db, tenant.id, SignatureMode.SERPRO_TIMESTAMP.value,
-        ):
-            return SignatureMode.EVIDENCE
-
-        from core_api.modules.signature_request.serpro_timestamp_service import timestamp_enabled, timestamp_required
-
-        if timestamp_required() and not timestamp_enabled():
-            return SignatureMode.EVIDENCE
-        identity = identity_summary(email)
-        if (
-            identity.account_status == "active"
-            and identity.issuing_country == "BR"
-            and identity.identifier_type in {"BR_CPF", "BR_CNPJ"}
         ):
             return SignatureMode.SERPRO_TIMESTAMP
         return SignatureMode.EVIDENCE
@@ -755,7 +779,7 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("Only the issuer can change the invitation representation policy", 403)
             signer = self._signer(db, signer_id, request.id, lock=True)
             if (
-                request.status not in {"draft", "open"} or request.expires_at <= DateTimeService.utc_now()
+                request.status != "draft" or allowed or request.expires_at <= DateTimeService.utc_now()
                 or signer.status not in {"pending", "viewed"} or signer.link_revoked_at is not None
                 or signer.represented_tenant_id is not None
             ):
@@ -778,9 +802,10 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("Signature mode is frozen after opening", 409)
             signer = self._signer(db, signer_id, request.id, lock=True)
             document = self._document(db, str(request.document_id))
-            if mode == SignatureMode.EVIDENCE and signer.signature_mode != mode.value:
+            tenant = db.get(TenantEntity, document.tenant_id)
+            if mode == SignatureMode.EVIDENCE and signer.signature_mode != mode.value and not tenant.country_code:
                 tenant_service.require_role(db, document.tenant_id, actor_id, {"admin"})
-            if not billing_service.signature_mode_enabled(
+            if not self._signer_mode_available(
                 db, document.tenant_id, mode.value
             ):
                 raise WorkflowError(
@@ -819,6 +844,9 @@ class DatabaseSignatureWorkflowService:
                 email = signer.email.strip().lower()
                 if email in seen or (search and search not in searchable(f"{signer.name} {email}")):
                     continue
+                tenant = db.get(TenantEntity, tenant_id)
+                if tenant and self._personal_signer_restricted(db, tenant, email):
+                    continue
                 seen.add(email)
                 contacts.append(SignerContactRead(name=signer.name, email=email))
                 if len(contacts) == 50:
@@ -853,14 +881,11 @@ class DatabaseSignatureWorkflowService:
             return StampCapabilitiesRead(
                 signature_modes=[
                     mode for mode in SignatureMode
-                    if (mode != SignatureMode.EVIDENCE or member.role == "admin")
-                    and billing_service.signature_mode_enabled(db, tenant.id, mode.value)
+                    if (mode != SignatureMode.EVIDENCE or tenant.country_code or member.role == "admin")
+                    and self._signer_mode_available(db, tenant.id, mode.value)
                 ],
                 self_personal_signer=bool(
-                    user_id and tenant and (
-                        not self._personal_signer_restricted(db, tenant, actor_id.strip().lower(), user_id=user_id)
-                        or bool(self._eligible_representations(db, actor_id, tenant.id))
-                    )
+                    user_id and (tenant.kind == "personal" or bool(self._eligible_representations(db, actor_id, tenant.id)))
                 ),
                 placement=placement,
                 branding=branding,
@@ -966,7 +991,7 @@ class DatabaseSignatureWorkflowService:
                 {
                     mode
                     for mode in requested_modes.values()
-                    if not billing_service.signature_mode_enabled(
+                    if not self._signer_mode_available(
                         db, tenant_id, str(mode)
                     )
                 }
@@ -1007,7 +1032,10 @@ class DatabaseSignatureWorkflowService:
                 placements=positions,
                 customization=customization,
                 signer_customizations=by_signer,
-                signer_signature_modes=payload.signer_signature_modes,
+                signer_signature_modes={
+                    signer_id: mode for signer_id, mode in requested_modes.items()
+                    if mode != SignatureMode.EVIDENCE.value
+                },
             )
 
     @staticmethod
@@ -1188,7 +1216,7 @@ class DatabaseSignatureWorkflowService:
                 {
                     signer.signature_mode
                     for signer in signers
-                    if not billing_service.signature_mode_enabled(
+                    if not self._signer_mode_available(
                         db, document.tenant_id, signer.signature_mode
                     )
                 }
@@ -1219,6 +1247,9 @@ class DatabaseSignatureWorkflowService:
                 raise WorkflowError("Document changed after request creation", 409)
             request.status = RequestStatus.OPEN.value
             request.opened_at = DateTimeService.utc_now()
+            modes = {signer.signature_mode for signer in signers}
+            if len(modes) == 1:
+                signature_mode = SignatureMode(next(iter(modes)))
             request.signature_mode = signature_mode.value
             self._audit(db, request.id, actor_id, "signature_request.opened", "signature_request", request.id, {"signature_mode": signature_mode.value})
             db.flush()
@@ -1263,18 +1294,11 @@ class DatabaseSignatureWorkflowService:
             stamp = None if administrative_view else signature.evidence_json.get("stamp") if signature is not None else None
             assigned_positions = [item for item in (request.stamp_placements or []) if str(item.get("signer_id")) == str(signer.id)]
             customization = self._signer_stamp_customization(request.stamp_customization_snapshot, signer.id)
-            options = []
-            required_company = None
-            if not administrative_view and signer.allow_workspace_choice and signer.status in {"pending", "viewed"}:
-                required_company = self._required_representation(db, request, auth_user_id)
-                options = [
-                    tenant_service.issuer_snapshot(company)
-                    for company in self._eligible_representations(
-                        db, auth_user_id,
-                        tenant.id if signer.participant_role == ParticipantRole.PERSONAL_SIGNER.value else required_company,
-                    )
-                ]
-            return SigningRead(representation_options=options, can_sign_personally=required_company is None, request=self._request_read(db, request), signer=self._signer_read(signer), document_title=document.title, original_filename=document.original_filename, account_country=tenant.country_code if tenant else None, stamp=stamp, stamp_positions=assigned_positions, stamp_customization=customization, viewer_mode="administrator" if administrative_view else "signer", issuer_snapshot=request.issuer_snapshot)
+            required_company = (
+                self._required_representation(db, request, auth_user_id)
+                if not administrative_view and signer.status in {"pending", "viewed"} else None
+            )
+            return SigningRead(can_sign_personally=signer.represented_tenant_id is None and required_company is None, request=self._request_read(db, request), signer=self._signer_read(signer), document_title=document.title, original_filename=document.original_filename, account_country=tenant.country_code if tenant else None, stamp=stamp, stamp_positions=assigned_positions, stamp_customization=customization, viewer_mode="administrator" if administrative_view else "signer", issuer_snapshot=request.issuer_snapshot)
 
     def signing_document(self, token: str, auth_user_id: str, *, administrator: bool = False) -> tuple[DocumentVersionRead, bytes]:
         with SessionLocal() as db:
@@ -2207,15 +2231,10 @@ class DatabaseSignatureWorkflowService:
     def _resolve_representation(cls, db, request, signer, actor_id: str, selected: UUID | None) -> UUID | None:
         if signer.link_revoked_at is not None:
             raise WorkflowError("Signing access has been revoked", 410)
-        fixed = signer.represented_tenant_id
-        if selected is not None and selected != fixed and (fixed is not None or not signer.allow_workspace_choice):
-            raise WorkflowError("The issuer did not authorize this signing representation", 403)
-        company_id = fixed or selected
-        if selected is not None and getattr(signer, "participant_role", None) == ParticipantRole.PERSONAL_SIGNER.value:
-            document = db.get(DocumentEntity, request.document_id)
-            if document is None or selected != document.tenant_id:
-                raise WorkflowError("This invitation only allows representation of the issuing workspace", 403)
         required = cls._required_representation(db, request, actor_id)
+        company_id = signer.represented_tenant_id
+        if selected is not None and selected != company_id:
+            raise WorkflowError("The issuer did not authorize this signing representation", 403)
         if required is not None and company_id != required:
             raise WorkflowError("This member can only sign as a representative of the workspace company", 403)
         return company_id

@@ -64,7 +64,9 @@ class TenantMemberEntity(BaseEntity):
     stamp_access: Mapped[str] = mapped_column(String(16), nullable=False, default="placement", server_default="placement")
     edit_request_logo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     edit_branch_logo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
-    sign_company_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    sign_company_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    document_limit: Mapped[int | None] = mapped_column(Integer)
+    show_workspace_quota: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     own_files_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     document_scope: Mapped[str] = mapped_column(String(16), nullable=False, default="own", server_default="own")
 

@@ -175,6 +175,7 @@ class SignerSignatureModeUpdate(BaseModel):
 
 
 class SignerRepresentativeRead(BaseModel):
+    can_sign_personally: bool = False
     member_id: UUID
     tenant_id: UUID
     email: str

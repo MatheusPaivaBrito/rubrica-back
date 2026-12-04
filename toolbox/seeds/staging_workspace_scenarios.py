@@ -58,7 +58,7 @@ def _business(db, key: str, index: int, parent_id: UUID | None = None) -> Tenant
     return tenant
 
 
-def _member(db, tenant, users, key, *, role="member", status="active", scope="own", company_only=False):
+def _member(db, tenant, users, key, *, role="member", status="active", scope="own", company_only=True):
     email = staging_email(key)
     if db.scalar(select(TenantMemberEntity.id).where(
         TenantMemberEntity.tenant_id == tenant.id, TenantMemberEntity.auth_user_uuid == users[email],

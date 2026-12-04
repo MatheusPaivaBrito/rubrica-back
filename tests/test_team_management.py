@@ -697,6 +697,7 @@ def test_company_only_signing_scopes_immediate_policy_to_issuing_workspace(team_
         link_revoked_at=None, participant_role="external_signer", represented_tenant_id=None,
     )
     check = DatabaseSignatureWorkflowService._resolve_representation
+    module.tenant_service.update_document_scope(tenant_id, ids[1], None, admin, sign_company_only=False)
     with factory() as db:
         check(db, request, signer, member, None)
     module.tenant_service.update_document_scope(tenant_id, ids[1], None, admin, sign_company_only=True)
@@ -1269,3 +1270,46 @@ def test_reduce_paid_addons_at_renewal(team_db, monkeypatch, remove_seats, remov
     schedule["current_phase"] = {"start_date": renewal}
     summary = capacity.current_capacity(tenant_id, subject)
     assert summary.scheduled_reduction_at is None and summary.can_purchase and summary.can_reduce
+
+
+def test_member_document_allowance_is_private_and_enforced_per_workspace(team_db, monkeypatch):
+    from core_api.modules.billing import billing_service as billing
+    from core_api.modules.tenant.tenant_schema import MemberDocumentQuotaUpdate
+
+    factory, tenant_id, ids = team_db
+    monkeypatch.setattr(billing, "SessionLocal", factory)
+    subject = "member1@example.local"
+    service = billing.BillingService()
+    with factory.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        account.usage_period_starts_at = DateTimeService.utc_now() - timedelta(days=2)
+        account.files_uploaded_in_period = 8
+        db.add(DocumentEntity(
+            tenant_id=tenant_id, organization_id="team-test", title="Synthetic upload",
+            original_filename="test.pdf", content_type="application/pdf", storage_key="test.pdf",
+            sha256="0" * 64, version=1, status="ready", created_by=subject,
+            deleted_at=DateTimeService.utc_now(),
+        ))
+
+    admin = "member0@example.local"
+    change = module.tenant_service.update_member_role
+    change(tenant_id, ids[1], "member", admin, document_quota=MemberDocumentQuotaUpdate(limit=1, show_workspace_quota=False))
+    summary = service.member_document_allowance(tenant_id, subject)
+    assert (summary.used, summary.limit, summary.workspace_used, summary.workspace_limit) == (1, 1, None, None)
+    with factory.begin() as db, pytest.raises(WorkflowError) as denied:
+        service.consume_document(db, tenant_id, subject)
+    assert denied.value.code == "member_document_limit"
+
+    change(tenant_id, ids[1], "member", admin, document_quota=MemberDocumentQuotaUpdate(limit=10, show_workspace_quota=True))
+    summary = service.member_document_allowance(tenant_id, subject)
+    assert (summary.used, summary.limit, summary.workspace_used, summary.workspace_limit) == (1, 10, 8, 220)
+    assert service.member_document_allowance(tenant_id, "member2@example.local").used == 0
+    with factory.begin() as db:
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        account.files_uploaded_in_period = 220
+        with pytest.raises(WorkflowError, match="Monthly file allowance"):
+            service.consume_document(db, tenant_id, subject)
+        assert account.files_uploaded_in_period == 220
+        account.usage_period_starts_at = DateTimeService.utc_now() + timedelta(seconds=1)
+        account.files_uploaded_in_period = 0
+    assert service.member_document_allowance(tenant_id, subject).used == 0

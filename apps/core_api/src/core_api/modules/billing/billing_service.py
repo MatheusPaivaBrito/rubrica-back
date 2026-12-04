@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID
 
 import stripe
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -20,6 +20,7 @@ from core_api.modules.billing.billing_entity import (
 )
 from core_api.modules.billing.billing_schema import (
     BillingAccountRead,
+    MemberDocumentAllowanceRead,
     BillingBranchPriceConfirmation,
     BillingPlanPriceRead,
     BillingCheckoutRead,
@@ -61,6 +62,7 @@ from core_api.modules.tenant.business_upgrade_review import (
     prepare_business_checkout,
     require_branch_plan,
 )
+from core_api.modules.document.document_entity import DocumentEntity
 from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
 from core_api.modules.tenant.tenant_service import billing_currency_for_country, tenant_service
 from core_api.observability_metrics import PAYMENT_TECHNICAL_FAILURES
@@ -102,7 +104,7 @@ class BillingService:
             raise WorkflowError(str(exc), 503) from exc
 
     def account(self, tenant_id: UUID, subject: str) -> BillingAccountRead:
-        return self._account(tenant_id, subject, {"admin", "auditor"})
+        return self._account(tenant_id, subject, {"admin"})
 
     def plan_prices(self, tenant_id: UUID, subject: str) -> list[BillingPlanPriceRead]:
         with SessionLocal() as database:
@@ -416,10 +418,45 @@ class BillingService:
             )
         account.signatures_used += 1
 
-    def consume_document(self, database, tenant_id: UUID) -> None:
+    @staticmethod
+    def _member_documents_used(database, account, subject: str) -> int:
+        start = account.usage_period_starts_at or DateTimeService.utc_now().replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0,
+        )
+        # Soft-deleted uploads still consume the cycle's allowance.
+        return database.scalar(select(func.count(DocumentEntity.id)).where(
+            DocumentEntity.tenant_id == account.tenant_id,
+            func.lower(DocumentEntity.created_by) == subject.strip().lower(),
+            DocumentEntity.created_at >= start,
+        )) or 0
+
+    def member_document_allowance(self, tenant_id: UUID, subject: str) -> MemberDocumentAllowanceRead:
+        with SessionLocal.begin() as database:
+            member = tenant_service.require_role(database, tenant_id, subject, allow_over_limit=True)
+            account = self._account_entity(database, tenant_id, allow_closed=False)
+            personal_limit = member.document_limit if member.tenant_id == tenant_id else None
+            show_total = member.role == "admin" or member.show_workspace_quota
+            workspace_limit = None if account.complimentary_lifetime else self._active_plan_file_limit(account)
+            return MemberDocumentAllowanceRead(
+                used=self._member_documents_used(database, account, subject),
+                limit=personal_limit,
+                workspace_used=account.files_uploaded_in_period if show_total and workspace_limit is not None else None,
+                workspace_limit=workspace_limit if show_total else None,
+                workspace_exhausted=workspace_limit is not None and account.files_uploaded_in_period >= workspace_limit,
+            )
+
+    def consume_document(self, database, tenant_id: UUID, subject: str | None = None) -> None:
         account = self._account_entity(
             database, tenant_id, lock=True, allow_closed=False,
         )
+        if subject is not None:
+            member = tenant_service.require_role(database, tenant_id, subject, {"admin", "member"})
+            database.refresh(member)
+            if (
+                member.tenant_id == tenant_id and member.document_limit is not None
+                and self._member_documents_used(database, account, subject) >= member.document_limit
+            ):
+                raise WorkflowError("Your document allowance for this workspace has been reached", 402, code="member_document_limit")
         if getattr(account, "complimentary_lifetime", False):
             return
         limit = self._active_plan_file_limit(account)

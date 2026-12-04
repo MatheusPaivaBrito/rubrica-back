@@ -6,6 +6,14 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class MemberDocumentAllowanceRead(BaseModel):
+    used: int
+    limit: int | None
+    workspace_limit: int | None
+    workspace_used: int | None
+    workspace_exhausted: bool
+
+
 class BillingPlanPriceRead(BaseModel):
     product_code: str
     billing_interval: Literal["month", "year"]

@@ -24,6 +24,7 @@ from core_api.modules.tenant.tenant_identity import InvalidBusinessIdentifierErr
 from core_api.modules.tenant.user_client import invite_auth_user, resolve_auth_user
 from shared_kernel.time.datetime_service import DateTimeService
 from core_api.modules.tenant.tenant_schema import (
+    MemberDocumentQuotaUpdate,
     TenantBusinessConversion,
     TenantCreate,
     TenantMemberCreate,
@@ -683,6 +684,7 @@ class TenantService:
         self, tenant_id: UUID, member_id: UUID, role: str, subject: str,
         *, scope: str | None = None, sign_company_only: bool | None = None,
         stamp_access: str | None = None, edit_branch_logo: bool | None = None, edit_request_logo: bool | None = None,
+        document_quota: MemberDocumentQuotaUpdate | None = None,
     ) -> TenantTeamRead:
         with SessionLocal.begin() as db:
             self._lock_team(db, tenant_id)
@@ -701,7 +703,7 @@ class TenantService:
             )
             if member is None:
                 raise WorkflowError("Member does not belong to this tenant", 404)
-            if member.id == actor.id:
+            if member.id == actor.id and role != member.role:
                 raise WorkflowError("Another administrator must change your role", 409)
             previous_role = member.role
             if role == "admin" and previous_role != "admin":
@@ -738,6 +740,14 @@ class TenantService:
                         "role": role,
                     },
                 )
+            if document_quota is not None:
+                if db.get(TenantEntity, tenant_id).kind != "business":
+                    raise WorkflowError("Member document quotas require a business workspace", 409)
+                member.document_limit = document_quota.limit
+                member.show_workspace_quota = document_quota.show_workspace_quota
+                self._audit(db, tenant_id, subject, "tenant.member_document_quota_updated", {
+                    "member_id": str(member.id), **document_quota.model_dump(),
+                })
             if scope is not None or sign_company_only is not None:
                 self._apply_member_document_scope(db, member, subject, scope, sign_company_only)
             if (
@@ -822,7 +832,7 @@ class TenantService:
                     member.joined_at = now
                     member.own_files_since = now
                     member.document_scope = "own"
-                    member.sign_company_only = False
+                    member.sign_company_only = True
                     member.stamp_access = "placement"
                     member.edit_branch_logo = False
                     member.edit_request_logo = False
@@ -856,7 +866,7 @@ class TenantService:
         scope: str | None, sign_company_only: bool | None,
     ) -> None:
         tenant_id = member.tenant_id
-        if member.role == "admin":
+        if member.role == "admin" and scope is not None:
             raise WorkflowError("Administrators already have full workspace access", 409)
         previous = member.document_scope
         previous_signing = member.sign_company_only
