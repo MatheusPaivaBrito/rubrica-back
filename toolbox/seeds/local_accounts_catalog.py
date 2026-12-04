@@ -32,6 +32,9 @@ PERSONAL_PROFILE_SCENARIOS = {
     "perfil-incompleto": frozenset({"name", "country", "document"}),
 }
 
+DECLINED_ADDONS_SCENARIO = "extras-cartao-recusado"
+
+
 STAGING_SCENARIOS = (
     ("sem-workspace", "Conta antiga sem workspace"),
     ("ex-membro-sem-pessoal", "Desligado do último workspace, sem espaço pessoal"),
@@ -60,6 +63,7 @@ STAGING_SCENARIOS = (
     ("virada-ciclo", "Membro com assento ativo para testar retirada na virada"),
     ("encerramento", "Administrador de workspace descartável para encerramento"),
     *((key, f"Workspace pessoal · {key}") for key in PERSONAL_PROFILE_SCENARIOS),
+    (DECLINED_ADDONS_SCENARIO, "Compra de adicionais · cartão recusado"),
 )
 
 

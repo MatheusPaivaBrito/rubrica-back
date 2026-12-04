@@ -21,7 +21,7 @@ from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEnti
 from core_api.modules.tenant.tenant_identity import protect_cnpj
 from core_api.modules.tenant.tenant_schema import TenantProvision
 from shared_kernel.time.datetime_service import DateTimeService
-from toolbox.seeds.local_accounts_catalog import PERSONAL_PROFILE_SCENARIOS, staging_email
+from toolbox.seeds.local_accounts_catalog import DECLINED_ADDONS_SCENARIO, PERSONAL_PROFILE_SCENARIOS, staging_email
 from toolbox.seeds.local_test_accounts import AuthSessionLocal, CoreSessionLocal, _set_plan, require_test_environment, tenant_service
 from toolbox.seeds.scenario_pdf import scenario_pdf
 
@@ -37,7 +37,7 @@ def _fixture_cnpj(index: int) -> str:
 SCENARIO_BUSINESSES = {
     key: index for index, key in enumerate((
         "sede", "filial-a", "filial-b", "historico", "encerramento", "exportacao-aberta",
-        "exportacao-vencida", "permissoes", "vinculos",
+        "exportacao-vencida", "permissoes", "vinculos", DECLINED_ADDONS_SCENARIO,
     ), start=1)
 }
 
@@ -161,6 +161,9 @@ def seed_scenarios(users: dict[str, UUID], *, workspace_ids: dict[str, UUID]) ->
         expired = _business(db, "exportacao-vencida", workspace_ids=workspace_ids)
         access = _business(db, "permissoes", workspace_ids=workspace_ids)
         membership = _business(db, "vinculos", workspace_ids=workspace_ids)
+        declined_addons = _business(db, DECLINED_ADDONS_SCENARIO, workspace_ids=workspace_ids)
+        declined_addons_id = declined_addons.id
+        _member(db, declined_addons, users, DECLINED_ADDONS_SCENARIO, role="admin")
         for tenant, key in (
             (headquarters, "admin-sede"), (workspace_a, "gestor-filial"), (history, "admin-sede"),
             (closing, "encerramento"), (export, "exportacao-aberta"), (expired, "exportacao-vencida"),
@@ -243,4 +246,4 @@ def seed_scenarios(users: dict[str, UUID], *, workspace_ids: dict[str, UUID]) ->
             if tenant.workspace_closed_at is None:
                 tenant.workspace_closed_at = DateTimeService.utc_now() - timedelta(days=days)
                 tenant.closure_requested_at = tenant.workspace_closed_at
-    return (headquarters_id, a_id, b_id, history_id, closing_id, access_id, membership_id)
+    return (headquarters_id, a_id, b_id, history_id, closing_id, access_id, membership_id, declined_addons_id)

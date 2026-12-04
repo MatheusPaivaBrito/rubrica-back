@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -247,3 +248,39 @@ def test_seed_rejects_unconfigured_items_when_recovering_a_subscription(stripe_f
     assert (client.customer_creates, client.subscription_creates) == (1, 1)
     with session() as db:
         assert db.scalar(select(BillingAccountEntity)).provider == "fake"
+
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_declining_card_is_attached_only_once_and_set_on_the_subscription(attached):
+    method = stripe.StripeObject.construct_from({
+        "id": "pm_fixture", "customer": "cus_fixture", "livemode": False, "card": {"last4": "0341"},
+    }, "fixture")
+    subscription = stripe.StripeObject.construct_from({"id": "sub_fixture"}, "fixture")
+    client = Mock()
+    client.payment_methods.list.return_value.auto_paging_iter.return_value = iter([method] if attached else [])
+    client.payment_methods.attach.return_value = method
+
+    seed._set_declining_card(client, "cus_fixture", subscription)
+
+    assert client.payment_methods.attach.call_count == (0 if attached else 1)
+    if not attached:
+        assert client.payment_methods.attach.call_args.args == ("pm_card_chargeCustomerFail", {"customer": "cus_fixture"})
+    client.subscriptions.update.assert_called_once_with("sub_fixture", {"default_payment_method": "pm_fixture"})
+
+
+def test_declining_card_fixture_starts_with_a_paid_subscription(stripe_fixture, monkeypatch):
+    session, client, workspace = stripe_fixture
+    tenant_id = workspace(TEAM)
+    with session.begin() as db:
+        db.get(TenantEntity, tenant_id).slug = f"staging-cenario-{seed.DECLINED_ADDONS_SCENARIO}"
+    set_card = Mock()
+    monkeypatch.setattr(seed, "_set_declining_card", set_card)
+
+    seed.seed_stripe_subscriptions((tenant_id,))
+    seed.seed_stripe_subscriptions((tenant_id,))
+
+    set_card.assert_called_once_with(client.v1, "cus_fixture", client.subscription)
+    with session() as db:
+        assert db.scalar(select(BillingAccountEntity)).status == "active"
+        assert db.scalar(select(BillingPaymentEntity)).status == "paid"

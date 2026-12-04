@@ -14,6 +14,8 @@ from core_api.modules.billing.billing_service import BillingService
 from core_api.modules.billing.plan_catalog import ESSENTIAL, PROFESSIONAL, TEAM
 from core_api.modules.tenant.tenant_entity import TenantEntity
 
+from toolbox.seeds.local_accounts_catalog import DECLINED_ADDONS_SCENARIO
+
 SEED_SOURCE = "rubrica_staging_seed"
 
 
@@ -146,5 +148,22 @@ def _link_subscription(db, client, tenant, account) -> None:
         raise RuntimeError(f"No matching paid Stripe test invoice was found for {tenant.slug}.")
     if not _matches_monthly_items(subscription, price_id, currency, plan):
         raise RuntimeError(f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}.")
+    if tenant.slug == f"staging-cenario-{DECLINED_ADDONS_SCENARIO}":
+        _set_declining_card(client, customer.id, subscription)
     BillingService._apply_event(db, "customer.subscription.created", subscription, tenant.id)
     BillingService._apply_event(db, "invoice.payment_succeeded", invoice, tenant.id)
+
+
+
+def _set_declining_card(client, customer_id: str, subscription) -> None:
+    methods = client.payment_methods.list({"customer": customer_id, "type": "card", "limit": 100}).auto_paging_iter()
+    method = next((method for method in methods if (method.get("card") or {}).get("last4") == "0341"), None)
+    if method is None:
+        method = client.payment_methods.attach(
+            "pm_card_chargeCustomerFail", {"customer": customer_id},
+            options={"idempotency_key": f"rubrica-staging-decline-card-{customer_id}"},
+        )
+    if method.get("livemode") is not False or method.get("customer") != customer_id:
+        raise RuntimeError("Stripe returned a payment method outside the staging fixture.")
+    if BillingService._stripe_id(subscription.get("default_payment_method")) != method.id:
+        client.subscriptions.update(subscription.id, {"default_payment_method": method.id})

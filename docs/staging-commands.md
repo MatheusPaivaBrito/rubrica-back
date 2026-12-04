@@ -59,3 +59,14 @@ Estes comandos operam apenas sobre a instância local de Observability na porta 
 ## Testes automatizados
 
 - `make staging-test` — executa as suítes completas do backend e do frontend a partir dos commits atuais. Usa Docker com PostgreSQL e Redis descartáveis. Ao passar, mostra os totais aprovados do backend, do frontend e da bateria. O frontend deve estar em `../rubrica-front`. Use `FRONTEND_DIR=/caminho/rubrica-front` para outro checkout.
+
+### Compra de adicionais com cartão recusado
+
+O seed com `BILLING_PROVIDER=stripe` cria uma assinatura mensal ativa para
+`staging.cenario.extras-cartao-recusado@example.local` e vincula o cartão de teste
+final 0341 depois da primeira fatura paga. Esse cartão recusa a cobrança seguinte.
+
+1. Entre com a conta de teste e cote um assento extra em **Plano e cobrança**.
+2. Confirme a cobrança e verifique que o pagamento fica pendente e a quantidade contratada continua igual.
+3. Abra a fatura no Stripe e pague com o Visa de teste 4242 4242 4242 4242, validade futura e CVC de três dígitos.
+4. Volte ao Rúbrica e confira que o assento entra uma única vez, no workspace que fez a compra.
