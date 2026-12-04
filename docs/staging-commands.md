@@ -25,6 +25,7 @@ Execute na raiz do backend. Use `make staging-help` para consultar esta referên
 - `make staging-check-users` — lista todas as contas do Auth, incluindo inativas, e o total em uma consulta somente leitura.
 - `make staging-reset-db` — para a aplicação e apaga somente o volume PostgreSQL de staging.
 - `make staging-reset-db-seed` — valida staging, guarda os UUIDs das fixtures Stripe, apaga o PostgreSQL e executa o bootstrap completo. Com `BILLING_PROVIDER=stripe`, o seed usa esses UUIDs para reencontrar os clientes e as assinaturas de teste. Se o bootstrap falhar após o reset, corrija a causa e rode `make staging-bootstrap` para retomar com os UUIDs guardados.
+- `make staging-reset-db-seed STAGING_RESET_ALL_VOLUMES=1` — recria também os volumes locais de Redis e documentos do staging. Os objetos no R2 permanecem no bucket.
 
 Os resets apagam as contas e dados existentes no PostgreSQL de staging. Redis, R2 e os demais volumes são preservados.
 

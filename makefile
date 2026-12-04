@@ -185,12 +185,21 @@ staging-down:
 
 staging-reset-db:
 	@set -eu; \
-		volume=rubrica-staging_postgres_data; \
-		$(STAGING_COMPOSE) config --format json | python3 -c 'import json, sys; c = json.load(sys.stdin); sys.exit(0 if c.get("name") == "rubrica-staging" and c.get("volumes", {}).get("postgres_data", {}).get("name") == "rubrica-staging_postgres_data" else "Reset recusado: projeto ou volume PostgreSQL fora do staging.")'; \
-		labels="$$($(ISOLATED_DOCKER) volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "$$volume")"; \
-		test "$$labels" = rubrica-staging/postgres_data || { echo "[error] Volume PostgreSQL sem os rótulos esperados de staging"; exit 2; }; \
+		keys=postgres_data; \
+		if [ "$(STAGING_RESET_ALL_VOLUMES)" = 1 ]; then keys="postgres_data redis_data document_storage"; fi; \
+		$(STAGING_COMPOSE) config --format json | python3 -c 'import json, sys; c = json.load(sys.stdin); sys.exit(0 if c.get("name") == "rubrica-staging" and all(c.get("volumes", {}).get(key, {}).get("name") == "rubrica-staging_" + key for key in sys.argv[1:]) else "Reset recusado: projeto ou volume fora do staging.")' $$keys; \
+		volumes=; \
+		for key in $$keys; do \
+			volume="rubrica-staging_$$key"; \
+			if ! labels="$$($(ISOLATED_DOCKER) volume inspect --format '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' "$$volume" 2>/dev/null)"; then \
+				if [ "$$key" != postgres_data ]; then continue; fi; \
+				echo "[error] Volume PostgreSQL de staging indisponível"; exit 2; \
+			fi; \
+			test "$$labels" = "rubrica-staging/$$key" || { echo "[error] Volume sem os rótulos esperados de staging: $$volume"; exit 2; }; \
+			volumes="$$volumes $$volume"; \
+		done; \
 		$(STAGING_COMPOSE) down --remove-orphans; \
-		$(ISOLATED_DOCKER) volume rm "$$volume"
+		$(ISOLATED_DOCKER) volume rm $$volumes
 
 staging-reset-db-seed: staging-ensure
 	@set -eu; \

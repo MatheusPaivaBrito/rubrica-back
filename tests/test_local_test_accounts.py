@@ -175,7 +175,16 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
         ]
         return users, (essential, *businesses)
 
+    from toolbox.seeds.staging_workspace_scenarios import _business
+
     users, original_ids = provision({})
+    with session.begin() as db:
+        scenario = _business(db, "sede", workspace_ids={})
+        scenario_id = scenario.id
+        scenario.registration_source = "stripe"
+        scenario.registration_verification_status = "stripe_cnpj_required"
+    with session.begin() as db:
+        assert _business(db, "sede", workspace_ids={}).id == scenario_id
     team_id = original_ids[-1]
     with session.begin() as db:
         team = db.get(seed.TenantEntity, team_id)
@@ -190,7 +199,7 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
         assert db.get(seed.TenantEntity, team_id).registration_verification_status == "stripe_cnpj_required"
         assert db.scalar(select(seed.BillingAccountEntity).filter_by(tenant_id=team_id)).provider_subscription_id == "sub_team_fixture"
     captured = seed._stripe_workspace_ids()
-    assert set(captured.values()) == {str(value) for value in original_ids}
+    assert set(captured.values()) == {str(value) for value in (*original_ids, scenario_id)}
     with pytest.raises(RuntimeError, match="not owned by the local seed"):
         seed._business_tenant(users | {members[0][0]: uuid4()}, members, cnpj, name, plan, staging=True)
 
@@ -201,6 +210,12 @@ def test_staging_recreates_paid_workspace_ids_and_seeds_personal_signers(monkeyp
 
     users, rebuilt_ids = provision({key: UUID(value) for key, value in captured.items()})
     assert rebuilt_ids == original_ids
+    with session.begin() as db:
+        assert _business(db, "sede", workspace_ids={"staging-cenario-sede": scenario_id}).id == scenario_id
+    with session.begin() as db:
+        db.get(seed.TenantEntity, scenario_id).registration_lookup_hmac = "not-the-fixture"
+    with pytest.raises(RuntimeError, match="outside the staging scenario seed"):
+        seed._stripe_workspace_ids()
     with session.begin() as db:
         members = db.scalars(select(seed.TenantMemberEntity).where(
             seed.TenantMemberEntity.tenant_id == rebuilt_ids[-1],

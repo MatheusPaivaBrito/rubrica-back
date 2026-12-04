@@ -78,6 +78,7 @@ def _stripe_workspace_ids() -> dict[str, str]:
     if settings.BILLING_PROVIDER != "stripe":
         return {}
     from toolbox.seeds.staging_stripe import _stripe_test_client
+    from toolbox.seeds.staging_workspace_scenarios import SCENARIO_BUSINESSES, _fixture_cnpj, is_scenario_business
 
     _stripe_test_client()
     ids = {}
@@ -94,11 +95,14 @@ def _stripe_workspace_ids() -> dict[str, str]:
             tenant = db.scalar(select(TenantEntity).where(TenantEntity.registration_lookup_hmac == lookup))
             if tenant and _owns_business_fixture(db, tenant, members[0][0]):
                 ids[cnpj] = str(tenant.id)
-        for slug, tenant_id in db.execute(select(TenantEntity.slug, TenantEntity.id).where(
-            TenantEntity.registration_source == "staging_scenario",
-            TenantEntity.slug.startswith("staging-cenario-"),
-        )):
-            ids[slug] = str(tenant_id)
+        for key, index in SCENARIO_BUSINESSES.items():
+            slug = f"staging-cenario-{key}"
+            tenant = db.scalar(select(TenantEntity).where(TenantEntity.slug == slug))
+            if tenant:
+                _, lookup, _ = protect_cnpj(_fixture_cnpj(index))
+                if not is_scenario_business(tenant, key, lookup):
+                    raise RuntimeError(f"Refusing to capture a workspace outside the staging scenario seed: {slug}")
+                ids[slug] = str(tenant.id)
     return ids
 
 

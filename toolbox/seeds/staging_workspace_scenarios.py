@@ -34,14 +34,30 @@ def _fixture_cnpj(index: int) -> str:
     return digits
 
 
-def _business(db, key: str, index: int, parent_id: UUID | None = None, *, workspace_ids: dict[str, UUID]) -> TenantEntity:
+SCENARIO_BUSINESSES = {
+    key: index for index, key in enumerate((
+        "sede", "filial-a", "filial-b", "historico", "encerramento", "exportacao-aberta",
+        "exportacao-vencida", "permissoes", "vinculos",
+    ), start=1)
+}
+
+
+def is_scenario_business(tenant: TenantEntity, key: str, lookup: str) -> bool:
+    return (
+        tenant.slug == f"staging-cenario-{key}" and tenant.kind == "business"
+        and tenant.registration_lookup_hmac == lookup
+        and tenant.registration_source in {"staging_scenario", "stripe"}
+    )
+
+
+def _business(db, key: str, parent_id: UUID | None = None, *, workspace_ids: dict[str, UUID]) -> TenantEntity:
     slug = f"staging-cenario-{key}"
+    encrypted, lookup, masked = protect_cnpj(_fixture_cnpj(SCENARIO_BUSINESSES[key]))
     tenant = db.scalar(select(TenantEntity).where(TenantEntity.slug == slug))
     if tenant is not None:
-        if tenant.registration_source != "staging_scenario":
-            raise RuntimeError("Refusing to update a workspace outside the staging scenario seed")
+        if not is_scenario_business(tenant, key, lookup):
+            raise RuntimeError(f"Refusing to update a workspace outside the staging scenario seed: {slug}")
         return tenant
-    encrypted, lookup, masked = protect_cnpj(_fixture_cnpj(index))
     name = f"Cenário staging · {key}"
     tenant = TenantEntity(
         id=workspace_ids.get(slug), slug=slug, name=name, legal_name=name, kind="business", default_locale="pt-BR",
@@ -136,15 +152,15 @@ def seed_scenarios(users: dict[str, UUID], *, workspace_ids: dict[str, UUID]) ->
             user.preferred_identifier_id = next(item.id for item in identifiers if item.identifier_type == "BR_CPF")
 
     with CoreSessionLocal.begin() as db:
-        headquarters = _business(db, "sede", 1, workspace_ids=workspace_ids)
-        workspace_a = _business(db, "filial-a", 2, headquarters.id, workspace_ids=workspace_ids)
-        workspace_b = _business(db, "filial-b", 3, headquarters.id, workspace_ids=workspace_ids)
-        history = _business(db, "historico", 4, workspace_ids=workspace_ids)
-        closing = _business(db, "encerramento", 5, workspace_ids=workspace_ids)
-        export = _business(db, "exportacao-aberta", 6, workspace_ids=workspace_ids)
-        expired = _business(db, "exportacao-vencida", 7, workspace_ids=workspace_ids)
-        access = _business(db, "permissoes", 8, workspace_ids=workspace_ids)
-        membership = _business(db, "vinculos", 9, workspace_ids=workspace_ids)
+        headquarters = _business(db, "sede", workspace_ids=workspace_ids)
+        workspace_a = _business(db, "filial-a", headquarters.id, workspace_ids=workspace_ids)
+        workspace_b = _business(db, "filial-b", headquarters.id, workspace_ids=workspace_ids)
+        history = _business(db, "historico", workspace_ids=workspace_ids)
+        closing = _business(db, "encerramento", workspace_ids=workspace_ids)
+        export = _business(db, "exportacao-aberta", workspace_ids=workspace_ids)
+        expired = _business(db, "exportacao-vencida", workspace_ids=workspace_ids)
+        access = _business(db, "permissoes", workspace_ids=workspace_ids)
+        membership = _business(db, "vinculos", workspace_ids=workspace_ids)
         for tenant, key in (
             (headquarters, "admin-sede"), (workspace_a, "gestor-filial"), (history, "admin-sede"),
             (closing, "encerramento"), (export, "exportacao-aberta"), (expired, "exportacao-vencida"),
