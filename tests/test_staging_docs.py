@@ -45,7 +45,10 @@ def test_portal_generates_account_subpage(portal):
     assert "(test-accounts.md)" in (portal/"index.md").read_text()
     assert "(staging-commands.md)" in (portal/"index.md").read_text()
     assert "make staging-check-users" in (portal/"staging-commands.md").read_text()
-    assert "fictional-test-password" in (portal/"test-accounts.md").read_text()
+    accounts = (portal/"test-accounts.md").read_text()
+    assert "fictional-test-password" in accounts
+    assert "staging.cenario.extras-cartao-recusado@example.local" not in accounts.split("### Cobrança de adicionais")[0]
+    assert 'data-email="staging.cenario.extras-cartao-recusado@example.local"' in accounts.split("### Cobrança de adicionais")[1]
     assert not (portal/"accounts.md").exists()
 
 

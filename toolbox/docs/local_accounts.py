@@ -7,7 +7,8 @@ from shutil import copyfile
 from PIL import Image, ImageOps
 
 from toolbox.seeds.local_accounts_catalog import (
-    ACCOUNTS, LIFETIME, PROFESSIONAL, STAGING_ACCOUNTS, STAGING_CHECKOUT_ACCOUNTS, TEAM,
+    ACCOUNTS, DECLINED_ADDONS_SCENARIO, LIFETIME, PERSONAL_PROFILE_SCENARIOS, PROFESSIONAL,
+    STAGING_ACCOUNTS, STAGING_CHECKOUT_ACCOUNTS, TEAM, staging_email,
 )
 from toolbox.seeds.scenario_pdf import scenario_pdf
 
@@ -101,9 +102,12 @@ def main() -> None:
         lines += ["</div></section>"]
     if environment == "staging":
         lines += ["", "## Cenários de staging"]
+        scenarios = dict(STAGING_ACCOUNTS)
+        profiles = tuple((staging_email(key), scenarios[staging_email(key)]) for key in PERSONAL_PROFILE_SCENARIOS)
+        declined_email = staging_email(DECLINED_ADDONS_SCENARIO)
         groups = (
             ("Recuperação do espaço pessoal", STAGING_ACCOUNTS[:5]),
-            ("Criação de workspace a partir do perfil", STAGING_ACCOUNTS[26:]),
+            ("Criação de workspace a partir do perfil", profiles),
             ("Troca de workspace e franquia", STAGING_ACCOUNTS[5:8]),
             ("Permissões e readmissão", STAGING_ACCOUNTS[8:14]),
             ("Sede, filiais e sucessão", STAGING_ACCOUNTS[14:19]),
@@ -111,6 +115,7 @@ def main() -> None:
             ("Exportação e encerramento", (*STAGING_ACCOUNTS[20:22], STAGING_ACCOUNTS[25])),
             ("Checkout, upgrade e virada de ciclo", STAGING_ACCOUNTS[22:25]),
             ("Checkout por país e moeda", STAGING_CHECKOUT_ACCOUNTS),
+            ("Cobrança de adicionais", ((declined_email, scenarios[declined_email]),)),
         )
         for title, accounts in groups:
             lines += ["", f"### {title}", '<section class="plan-card"><div class="account-list">']
