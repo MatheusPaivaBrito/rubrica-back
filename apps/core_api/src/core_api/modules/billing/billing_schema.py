@@ -160,6 +160,7 @@ class BillingCapacityRead(BaseModel):
     pending_payment: bool
     payment_failed: bool = False
     invoice_url: str | None = None
+    scheduled_plan: str | None = None
     scheduled_reduction_at: datetime | None = None
     scheduled_seat_reduction: int = 0
     scheduled_document_reduction: int = 0
@@ -172,6 +173,7 @@ class BillingCapacityQuoteCreate(BaseModel):
     seats: int = Field(default=0, ge=0, le=999, strict=True)
     documents: int = Field(default=0, ge=0, le=100_000, strict=True)
     upgrade_to_team: bool = False
+    target_plan: Literal["rubrica_intermediate", "rubrica_team"] | None = None
     reduce: bool = False
 
 

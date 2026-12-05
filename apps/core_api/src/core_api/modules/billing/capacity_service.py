@@ -118,6 +118,10 @@ def _capacity_read(account, subscription, grouped, schedule=None):
     )
     future = _future_reduction(schedule)
     quantities = dict(_phase_quantities(future["items"])) if future else {}
+    professional_price = BillingService._configured_prices("PROFESSIONAL", "MONTHLY").get(subscription["currency"].upper())
+    scheduled_plan = (
+        PROFESSIONAL if professional_price in quantities and grouped["plan"]["price"]["id"] not in quantities else None
+    )
 
     def reduction(kind):
         item = grouped.get(kind)
@@ -134,7 +138,8 @@ def _capacity_read(account, subscription, grouped, schedule=None):
         ) else None,
         can_purchase=can_change and (not subscription.get("schedule") or (schedule is not None and future is None)),
         can_reduce=can_change and (not subscription.get("schedule") or schedule is not None)
-        and any(kind in grouped for kind in ("seat", "document")),
+        and (scheduled_plan is not None or any(kind in grouped for kind in ("seat", "document"))),
+        scheduled_plan=scheduled_plan,
         scheduled_reduction_at=BillingService._timestamp(future["start_date"]) if future else None,
         scheduled_seat_reduction=reduction("seat"),
         scheduled_document_reduction=reduction("document"),
@@ -198,29 +203,35 @@ def current_capacity(tenant_id: UUID, subject: str) -> BillingCapacityRead:
 
 
 def quote_capacity(tenant_id: UUID, subject: str, request: BillingCapacityQuoteCreate) -> BillingCapacityQuoteRead:
-    if not (request.seats or request.documents or request.upgrade_to_team or request.reduce):
+    if not (request.seats or request.documents or request.upgrade_to_team or request.target_plan or request.reduce):
         raise WorkflowError("Select at least one change to quote", 422)
     with SessionLocal() as database:
         tenant, account, provider, sub = _stripe_connection(database, tenant_id, subject)
         group = _items(sub)
         if request.reduce:
             return _quote_reduction(tenant_id, subject, request, account, sub, group)
-        current = _capacity_read(account, sub, group, _reduction_schedule(sub))
+        schedule = _reduction_schedule(sub)
+        current = _capacity_read(account, sub, group, schedule)
         if not current.can_purchase or BillingService._product_code(sub) != account.current_product_code:
             raise WorkflowError("Monthly capacity changes are unavailable for this subscription", 409)
         if request.upgrade_to_team and (account.current_product_code != PROFESSIONAL or tenant.parent_workspace_id):
             raise WorkflowError("The current workspace cannot switch to Team here", 409)
 
-        target_plan = TEAM if request.upgrade_to_team else account.current_product_code
+        target_plan = request.target_plan or (TEAM if request.upgrade_to_team else account.current_product_code)
+        plan_change = target_plan != account.current_product_code
+        if request.target_plan and (request.upgrade_to_team or request.seats or request.documents or not plan_change or tenant.parent_workspace_id):
+            raise WorkflowError("Select a different monthly plan for this workspace", 409)
+        downgrade = plan_change and target_plan == PROFESSIONAL
+        scheduled_downgrade = downgrade and settings.ENVIRONMENT == "production"
         changes = []
         lines = {line.kind: line for line in current.lines}
         next_quantities = {}
         try:
-            if request.upgrade_to_team:
-                team_id = BillingService._price_for_currency(current.currency, TEAM, "month")
-                team_amount = _read_catalog_price(provider, team_id, current.currency)
-                changes.append({"id": group["plan"]["id"], "price": team_id, "quantity": 1})
-                lines["plan"] = BillingCapacityLine(kind="plan", quantity=1, unit_amount_minor=team_amount)
+            if plan_change:
+                new_price = BillingService._price_for_currency(current.currency, target_plan, "month")
+                new_amount = _read_catalog_price(provider, new_price, current.currency)
+                changes.append({"id": group["plan"]["id"], "price": new_price, "quantity": 1})
+                lines["plan"] = BillingCapacityLine(kind="plan", quantity=1, unit_amount_minor=new_amount)
             for kind, increase, price_group in (
                 ("seat", request.seats, "SEAT"), ("document", request.documents, "DOCUMENT_PACK"),
             ):
@@ -245,7 +256,7 @@ def quote_capacity(tenant_id: UUID, subject: str, request: BillingCapacityQuoteC
 
             now = DateTimeService.utc_now()
             timestamp = int(now.timestamp())
-            proration = _preview_proration(sub.id, changes, timestamp)
+            proration = 0 if downgrade else _preview_proration(sub.id, changes, timestamp)
             recurring = sum(line.quantity * line.unit_amount_minor for line in lines.values())
             alternative = None
             if (
@@ -269,16 +280,28 @@ def quote_capacity(tenant_id: UUID, subject: str, request: BillingCapacityQuoteC
         limit = document_limit(CATALOG[target_plan], next_quantities["document"] + account.legacy_seat_documents)
         before = StripeBillingProvider._priced_quantities(group.values())
         after = _target_quantities(group, changes)
-        token = _sign_quote(tenant_id, subject, {
+        effective_at = None
+        quote = {
             "subscription": sub.id, "invoice": _invoice(sub).get("id"), "date": timestamp,
             "items": changes, "before": before, "after": after, "plan": target_plan,
             "seats": contracted, "documents": next_quantities["document"], "proration": proration,
-        })
+            "no_proration": downgrade,
+        }
+        if scheduled_downgrade:
+            _, effective_at = BillingService._subscription_period(sub)
+            if effective_at is None or effective_at <= now:
+                raise WorkflowError("The subscription renewal date is unavailable", 409)
+            quote.update({
+                "reduce": True, "effective": int(effective_at.timestamp()), "nonce": uuid4().hex,
+                "scheduled": before, "schedule_id": schedule.id if schedule else None,
+                "plan_prices": [group["plan"]["price"]["id"], new_price],
+            })
+        token = _sign_quote(tenant_id, subject, quote)
         return BillingCapacityQuoteRead(
             **current.model_dump(exclude={"lines", "recurring_subtotal_minor"}),
             lines=list(lines.values()), recurring_subtotal_minor=recurring, token=token,
             estimated_proration_minor=proration, contracted_seats=contracted, documents_limit=limit,
-            team_alternative_subtotal_minor=alternative,
+            team_alternative_subtotal_minor=alternative, effective_at=effective_at,
         )
 
 
@@ -324,7 +347,11 @@ def _future_reduction(schedule):
 def _quote_reduction(tenant_id, subject, request, account, sub, group):
     schedule = _reduction_schedule(sub)
     current = _capacity_read(account, sub, group, schedule)
-    if not current.can_reduce or request.upgrade_to_team or BillingService._product_code(sub) != account.current_product_code:
+    if (
+        not current.can_reduce or request.upgrade_to_team or request.target_plan
+        or (current.scheduled_plan and (request.seats or request.documents))
+        or BillingService._product_code(sub) != account.current_product_code
+    ):
         raise WorkflowError("This subscription cannot schedule a capacity reduction", 409)
     _, end = BillingService._subscription_period(sub)
     now = DateTimeService.utc_now()
@@ -369,7 +396,7 @@ def _phase_discounts(discounts):
     return result or ""
 
 
-def _schedule_phase(phase, quantities, *, next_phase=False):
+def _schedule_phase(phase, quantities, *, next_phase=False, plan_prices=None):
     # Preserve the billing configuration of subscriptions managed by the app.
     # Stripe returns expanded discount and tax objects where writes take IDs.
     if any(phase.get(key) for key in ("add_invoice_items", "transfer_data", "trial_end", "billing_thresholds")):
@@ -393,6 +420,8 @@ def _schedule_phase(phase, quantities, *, next_phase=False):
     result["items"] = []
     for item in phase["items"]:
         price = BillingService._stripe_id(item["price"])
+        if plan_prices and price == plan_prices[0]:
+            price = plan_prices[1]
         quantity = quantities.get(price)
         if not quantity:
             continue
@@ -429,12 +458,14 @@ def _confirm_reduction(account, sub, quote, token):
         raise WorkflowError("The subscription changed. Request a new quote", 409)
     if after == scheduled and (schedule or not sub.get("schedule")):
         return BillingCapacityChangeRead(status="applied" if after == before else "scheduled")
+    gates = _capacity_read(account, {**sub, "schedule": schedule}, grouped, schedule)
+    can_confirm = gates.can_purchase if quote.get("plan_prices") else gates.can_reduce
     if (
         scheduled != expected or (schedule.id if schedule else None) != quote["schedule_id"]
         or now - datetime.fromtimestamp(quote["date"], tz=UTC) > QUOTE_LIFETIME
         # An initial Stripe schedule can already be attached on a retry of the
         # same create request. Its ID is checked against the idempotent response.
-        or not _capacity_read(account, {**sub, "schedule": schedule}, grouped, schedule).can_reduce
+        or not can_confirm
     ):
         raise WorkflowError("The quote expired or the subscription changed. Request a new quote", 409)
 
@@ -466,7 +497,10 @@ def _confirm_reduction(account, sub, quote, token):
         stripe.SubscriptionSchedule.modify(
             schedule.id, end_behavior="release", proration_behavior="none",
             metadata={"source": REDUCTION_SOURCE}, idempotency_key=key,
-            phases=[_schedule_phase(phase, dict(before)), _schedule_phase(phase, dict(after), next_phase=True)],
+            phases=[
+                _schedule_phase(phase, dict(before)),
+                _schedule_phase(phase, dict(after), next_phase=True, plan_prices=quote.get("plan_prices")),
+            ],
         )
     except (WorkflowError, stripe.InvalidRequestError) as exc:
         if new_schedule_id:
@@ -553,15 +587,18 @@ def confirm_capacity(tenant_id: UUID, subject: str, token: str) -> BillingCapaci
             ):
                 raise WorkflowError("The quote expired or the subscription changed. Request a new quote", 409)
             try:
-                proration = _preview_proration(sub.id, quote["items"], quote["date"])
+                proration = 0 if quote.get("no_proration") else _preview_proration(sub.id, quote["items"], quote["date"])
                 if proration != quote["proration"]:
                     raise WorkflowError("The prorated amount changed. Request a new quote", 409)
                 key = "rubrica-capacity-" + sha256(token.encode()).hexdigest()
                 if schedule:
                     stripe.SubscriptionSchedule.release(schedule.id, idempotency_key=f"{key}-release")
                 updated = stripe.Subscription.modify(
-                    sub.id, items=quote["items"], proration_date=quote["date"],
-                    payment_behavior="pending_if_incomplete", proration_behavior="always_invoice",
+                    sub.id, items=quote["items"],
+                    **({"proration_behavior": "none"} if quote.get("no_proration") else {
+                        "proration_date": quote["date"], "proration_behavior": "always_invoice",
+                        "payment_behavior": "pending_if_incomplete",
+                    }),
                     expand=["latest_invoice"], idempotency_key=key,
                 )
             except stripe.CardError as exc:

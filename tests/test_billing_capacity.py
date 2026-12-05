@@ -484,6 +484,55 @@ def test_purchase_recovers_a_paid_proration_without_resending_after_timeout(bran
     assert_addons(case, 6, 20)
 
 
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_team_to_professional_keeps_extras_on_the_same_subscription(branch_billing, monkeypatch, environment):
+    case = branch_billing
+    tenant_id = case.ids["branch_a"]
+    monkeypatch.setattr(capacity.settings, "ENVIRONMENT", environment)
+    monkeypatch.setattr(capacity.settings, "STRIPE_PRICE_TEAM_MONTHLY_BRL", "price_team")
+    monkeypatch.setattr(capacity.settings, "STRIPE_PRICE_PROFESSIONAL_MONTHLY_BRL", "price_professional")
+    monkeypatch.setattr(capacity.StripeBillingProvider, "catalog_price", lambda *_args: {
+        "active": True, "currency": "brl", "unit_amount": 6990,
+        "recurring": {"interval": "month", "interval_count": 1},
+    })
+    with case.db.begin() as db:
+        db.get(TenantEntity, tenant_id).parent_workspace_id = None
+        db.add(TenantMemberEntity(tenant_id=tenant_id, auth_user_id=ADMIN, role="admin", status="active"))
+        account = db.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id))
+        account.current_product_code = "rubrica_team"
+        account.contracted_seats = 12
+    plan = subscription_item("price_team", 1, 14990)
+    case.sub["items"]["data"][0] = plan
+    case.schedule["phases"][0]["items"][0] = {"price": "price_team", "quantity": 1}
+
+    quote = capacity.quote_capacity(tenant_id, ADMIN, BillingCapacityQuoteCreate(target_plan=PROFESSIONAL))
+    assert (quote.recurring_subtotal_minor, quote.contracted_seats, quote.documents_limit) == (10570, 5, 107)
+    assert [(line.kind, line.quantity) for line in quote.lines] == [("plan", 1), ("seat", 2), ("document", 20)]
+    assert quote.estimated_proration_minor == 0
+
+    if environment == "staging":
+        _, seat, documents = case.sub["items"]["data"]
+        set_purchase_result(
+            case, invoice=case.sub["latest_invoice"],
+            items=[subscription_item("price_professional", 1, 6990), seat, documents],
+        )
+        assert confirm(case, quote).status == "applied"
+        assert case.api.purchase.call_args.kwargs["proration_behavior"] == "none"
+        assert case.api.purchase.call_args.kwargs["items"] == [{"id": plan["id"], "price": "price_professional", "quantity": 1}]
+        assert_addons(case, 5, 20)
+    else:
+        assert quote.effective_at is not None
+        assert confirm(case, quote).status == "scheduled"
+        case.api.purchase.assert_not_called()
+        assert_addons(case, 12, 20)
+        assert {item["price"]: item["quantity"] for item in case.schedule["phases"][1]["items"]} == {
+            "price_professional": 1, "price_seat": 2, "price_document": 20,
+        }
+        assert capacity.current_capacity(tenant_id, ADMIN).scheduled_plan == PROFESSIONAL
+        assert confirm(case, quote_reduction(case, seats=0)).status == "applied"
+        assert capacity.current_capacity(tenant_id, ADMIN).scheduled_plan is None
+
+
 def test_zero_proration_does_not_open_the_previous_invoice(branch_billing):
     case = branch_billing
     case.api.invoice.return_value = {"lines": {"data": []}}
