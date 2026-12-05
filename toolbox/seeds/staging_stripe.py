@@ -141,6 +141,14 @@ def _link_subscription(db, client, tenant, account, *, reset_addons: bool) -> No
         or subscription.get("status") != "active"
     ):
         raise RuntimeError(f"No matching active Stripe test subscription was found for {tenant.slug}.")
+    legacy_price = os.getenv("STAGING_SEED_LEGACY_PRICE")
+    if reset_addons and legacy_price and os.getenv("STAGING_SEED_REPAIR_WORKSPACE") == tenant.slug:
+        if not _matches_monthly_items(subscription, price_id, currency, plan, resetting=True):
+            if not _matches_monthly_items(subscription, legacy_price, currency, plan, resetting=True):
+                raise RuntimeError(f"The supplied legacy base price does not match {tenant.slug}.")
+            subscription = _reset_subscription_addons(
+                client, subscription, legacy_price, currency, plan, replacement_price=price_id,
+            )
     if not _matches_monthly_items(subscription, price_id, currency, plan, resetting=reset_addons):
         items = subscription.get("items") or {}
         observed = [
@@ -179,7 +187,7 @@ def _invoice_belongs_to_subscription(invoice, subscription) -> bool:
     )
 
 
-def _reset_subscription_addons(client, subscription, base_price: str, currency: str, plan: str):
+def _reset_subscription_addons(client, subscription, base_price: str, currency: str, plan: str, *, replacement_price: str | None = None):
     key = f"rubrica-staging-reset-addons-{subscription.id}"
     if subscription.get("pending_update"):
         invoice = subscription.get("latest_invoice") or {}
@@ -209,23 +217,29 @@ def _reset_subscription_addons(client, subscription, base_price: str, currency: 
         client.subscription_schedules.release(schedule_id, options={"idempotency_key": f"{key}-release-{schedule_id}"})
     items = (subscription.get("items") or {}).get("data") or []
     addons = [item for item in items if (item.get("price") or {}).get("id") != base_price]
-    if not addons:
+    if not addons and not replacement_price:
         return subscription
     if any(not item.get("id") for item in addons):
         raise RuntimeError("Stripe did not return the staging add-on item IDs.")
     addon_ids = sorted(item["id"] for item in addons)
+    updates = [{"id": item_id, "deleted": True} for item_id in addon_ids]
+    if replacement_price:
+        base_item = next(item for item in items if (item.get("price") or {}).get("id") == base_price)
+        if not base_item.get("id"):
+            raise RuntimeError("Stripe did not return the staging base item ID.")
+        updates.append({"id": base_item["id"], "price": replacement_price, "quantity": 1})
     updated = client.subscriptions.update(
         subscription.id, {
-            "items": [{"id": item_id, "deleted": True} for item_id in addon_ids],
+            "items": updates,
             "proration_behavior": "none", "expand": ["latest_invoice"],
         },
-        options={"idempotency_key": f"{key}-remove-{'-'.join(addon_ids)}"},
+        options={"idempotency_key": f"{key}-remove-{'-'.join(addon_ids)}-{replacement_price or 'keep-base'}"},
     )
     remaining = (updated.get("items") or {}).get("data") or []
     if (
         updated.id != subscription.id or updated.get("livemode") is not False or updated.get("pending_update")
         or updated.get("customer") != subscription.get("customer") or updated.get("status") != "active"
-        or (updated.get("items") or {}).get("has_more") or len(remaining) != 1 or (remaining[0].get("price") or {}).get("id") != base_price
+        or (updated.get("items") or {}).get("has_more") or len(remaining) != 1 or (remaining[0].get("price") or {}).get("id") != (replacement_price or base_price)
         or remaining[0].get("quantity") != 1
     ):
         raise RuntimeError("Stripe did not confirm the staging add-on reset.")

@@ -261,11 +261,18 @@ staging-migrate: staging-ensure
 	$(STAGING_COMPOSE) exec -T postgres bash /docker-entrypoint-initdb.d/init-multiple-databases.sh
 	$(STAGING_MAINTENANCE) run --rm --build alembic python toolbox/database/migrate.py all
 
+.PHONY: staging-repair-seed
+staging-repair-seed:
+	@printf '%s\n' "$(workspace)" | grep -Eq '^[A-Za-z0-9_-]+$$'
+	@printf '%s\n' "$(old_price)" | grep -Eq '^price_[A-Za-z0-9]+$$'
+	@test -s "$(STAGING_SEED_WORKSPACE_IDS)" || { echo "Nenhum reset pendente para retomar."; exit 1; }
+	$(MAKE) --no-print-directory staging-bootstrap STAGING_SEED_REPAIR_WORKSPACE="$(workspace)" STAGING_SEED_LEGACY_PRICE="$(old_price)"
+
 staging-seed: staging-migrate
 	@set -eu; \
 		ids="$(STAGING_SEED_WORKSPACE_IDS)"; \
 		if [ -s "$$ids" ]; then \
-			$(STAGING_SEED) run --rm --build -e "STAGING_SEED_WORKSPACE_IDS=$$(cat "$$ids")" -e STAGING_SEED_RESET_ADDONS=1 seed; \
+			$(STAGING_SEED) run --rm --build -e "STAGING_SEED_WORKSPACE_IDS=$$(cat "$$ids")" -e STAGING_SEED_RESET_ADDONS=1 -e "STAGING_SEED_REPAIR_WORKSPACE=$(STAGING_SEED_REPAIR_WORKSPACE)" -e "STAGING_SEED_LEGACY_PRICE=$(STAGING_SEED_LEGACY_PRICE)" seed; \
 		else \
 			$(STAGING_SEED) run --rm --build seed; \
 		fi

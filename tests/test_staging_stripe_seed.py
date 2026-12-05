@@ -330,3 +330,32 @@ def test_total_reset_clears_pending_fixture_invoice_and_scheduled_reduction(stri
     api.subscription_schedules.release.assert_called_once()
     assert api.subscription_schedules.release.call_args.args == ("sub_sched_fixture",)
     api.subscriptions.update.assert_not_called()
+
+
+def test_explicit_repair_replaces_legacy_base_and_removes_retired_addon(stripe_fixture):
+    _, client, workspace = stripe_fixture
+    tenant_id = workspace(TEAM)
+    seed.seed_stripe_subscriptions((tenant_id,))
+    subscription = client.subscription
+    subscription["items"]["data"] = [
+        {"id": "si_base", "price": client.get_price("price_legacy"), "quantity": 1},
+        {"id": "si_extra", "price": client.get_price("price_retired"), "quantity": 10},
+    ]
+
+    def update(subscription_id, params, *, options):
+        assert subscription_id == "sub_fixture"
+        assert params["items"] == [
+            {"id": "si_extra", "deleted": True},
+            {"id": "si_base", "price": "price_team", "quantity": 1},
+        ]
+        assert params["proration_behavior"] == "none"
+        subscription["items"]["data"] = [
+            {"id": "si_base", "price": client.get_price("price_team"), "quantity": 1},
+        ]
+        return subscription
+
+    client.v1.subscriptions.update = Mock(side_effect=update)
+    seed._reset_subscription_addons(
+        client.v1, subscription, "price_legacy", "BRL", TEAM, replacement_price="price_team",
+    )
+    client.v1.subscriptions.update.assert_called_once()
