@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
@@ -10,23 +10,14 @@ from shared_kernel.localization import (
     normalize_locale,
 )
 from auth_api.modules.users.user_identifier_service import (
+    IdentifierType,
     normalize_identifier_type,
     validate_identifier,
+    validate_personal_identifier,
 )
 
 
-IdentityDocumentType = Literal[
-    "BR_CPF",
-    "BR_CNPJ",
-    "PT_NIF",
-    "PASSPORT",
-    "NATIONAL_ID",
-    "RESIDENCE_CARD",
-    "DRIVER_LICENSE",
-    "TAX_ID",
-    "OTHER",
-    "JP_MY_NUMBER",
-]
+IdentityDocumentType = IdentifierType
 
 
 def validate_new_password(value: str) -> str:
@@ -77,9 +68,10 @@ class PublicRegistration(BaseModel):
 
     @model_validator(mode="after")
     def validate_identity_fields(self) -> "PublicRegistration":
-        validate_identifier(self.identity_document_type, self.identity_document_value)
         if self.identity_document_type == "BR_CNPJ":
+            validate_identifier("BR_CNPJ", self.identity_document_value, issuing_country=self.identity_document_country)
             raise ValueError("A personal document is required to register an account")
+        validate_personal_identifier(self.identity_document_type, self.identity_document_value, issuing_country=self.identity_document_country)
         return self
 
 
@@ -105,14 +97,17 @@ class InternalMemberInvitation(BaseModel):
     @field_validator("identity_document_country", mode="before")
     @classmethod
     def normalize_invitation_country(cls, value: object) -> str:
-        return normalize_country_code(value) or "BR"
+        country = normalize_country_code(value)
+        if not country:
+            raise ValueError("The document issuing country is required")
+        return country
 
     @model_validator(mode="after")
     def validate_invitation_identity(self) -> "InternalMemberInvitation":
         self.identity_document_type = normalize_identifier_type(self.identity_document_type)
         if self.identity_document_type == "BR_CNPJ":
             raise ValueError("A personal document is required for a member invitation")
-        validate_identifier(self.identity_document_type, self.identity_document_value)
+        validate_personal_identifier(self.identity_document_type, self.identity_document_value, issuing_country=self.identity_document_country)
         return self
 
 
@@ -143,7 +138,7 @@ class EmailVerification(BaseModel):
     identity_document_value: str | None = Field(default=None, min_length=4, max_length=80)
 
     country_code: str | None = None
-    _normalize_country = field_validator("country_code", mode="before")(normalize_country_code)
+    _normalize_country = field_validator("country_code", "identity_document_country", mode="before")(normalize_country_code)
 
     _validate_new_password = field_validator("new_password")(validate_new_password)
 
@@ -154,7 +149,7 @@ class EmailVerification(BaseModel):
             raise ValueError("identity document type, country, and value must be provided together")
         if self.identity_document_type and self.identity_document_value:
             self.identity_document_type = normalize_identifier_type(self.identity_document_type)
-            validate_identifier(self.identity_document_type, self.identity_document_value)
+            validate_personal_identifier(self.identity_document_type, self.identity_document_value, issuing_country=self.identity_document_country or "")
         return self
 
 

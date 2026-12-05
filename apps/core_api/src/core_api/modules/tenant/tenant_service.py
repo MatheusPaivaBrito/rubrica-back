@@ -328,9 +328,12 @@ class TenantService:
             ))
             if existing:
                 raise WorkflowError("User is already a tenant member", 409)
+            if bool(payload.document_country) != bool(payload.document_type):
+                raise WorkflowError("Select both the document type and its issuing country", 422)
             user_uuid = invite_auth_user(
                 name=payload.name.strip(), email=email, document=payload.document,
-                locale=tenant.default_locale, country=tenant.country_code or "BR",
+                locale=tenant.default_locale, country=payload.document_country or tenant.country_code or "BR",
+                **({"document_type": payload.document_type} if payload.document_type else {}),
             )
             db.add(TenantMemberEntity(
                 tenant_id=tenant_id, auth_user_id=email, auth_user_uuid=user_uuid,
@@ -906,7 +909,10 @@ class TenantService:
             if not billing_service.business_features_enabled(db, tenant_id):
                 raise WorkflowError("A Professional or Team plan is required for a business tenant", 403)
             try:
-                encrypted, lookup, masked = protect_cnpj(payload.cnpj)
+                value = payload.cnpj or payload.registration_value
+                if not value or payload.registration_country not in (None, "BR") or payload.use_parent_registration:
+                    raise WorkflowError("Request business identity review for this workspace", 422)
+                encrypted, lookup, masked = protect_cnpj(value)
             except InvalidBusinessIdentifierError as exc:
                 raise WorkflowError(str(exc), 422) from exc
             conflict = db.scalar(
@@ -950,7 +956,7 @@ class TenantService:
         )
         if tenant is None:
             raise WorkflowError("Tenant not found", 404)
-        if tenant.registration_source == "manual_review":
+        if tenant.registration_source in {"manual_review", "parent_workspace"}:
             return tenant.registration_verification_status or "format_valid"
         tenant.registration_source = "stripe"
         tenant.registration_provider_reference = provider_reference

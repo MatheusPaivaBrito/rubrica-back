@@ -29,6 +29,7 @@ DOCUMENT_ROUTES = {
     "ECNPJ_PDF_SIGNING.md": "ecnpj-signing.md",
     "MVP_TENANT_BILLING_EMAIL_FLOW.md": "billing-and-email.md",
     "stripe-local.md": "stripe-local.md",
+    "identity-documents.md": "identity-documents.md",
 }
 
 
@@ -171,6 +172,7 @@ def main() -> None:
         "- [Comandos de staging](staging-commands.md)\n"
         "- [Gerador de CPF e CNPJ](gerador-cpf-cnpj.md)\n"
         "- [Logo para carimbo](logo-para-carimbo.md)\n"
+        "- [Documentos de identificação](identity-documents.md)\n"
         "- [Arquitetura](architecture.md)\n"
         "- [Preparação de produção](production.md)\n"
         "- [Carimbo do tempo SERPRO](serpro-timestamp.md)\n"

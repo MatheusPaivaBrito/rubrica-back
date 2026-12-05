@@ -44,6 +44,8 @@ def portal(tmp_path, monkeypatch):
 def test_portal_generates_account_subpage(portal):
     assert "(test-accounts.md)" in (portal/"index.md").read_text()
     assert "(staging-commands.md)" in (portal/"index.md").read_text()
+    assert "(identity-documents.md)" in (portal/"index.md").read_text()
+    assert "Número corporativo" in (portal/"identity-documents.md").read_text()
     assert "make staging-check-users" in (portal/"staging-commands.md").read_text()
     accounts = (portal/"test-accounts.md").read_text()
     assert "fictional-test-password" in accounts

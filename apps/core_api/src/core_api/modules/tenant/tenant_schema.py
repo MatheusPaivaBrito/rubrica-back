@@ -84,7 +84,10 @@ class TenantAccessState(BaseModel):
 
 class TenantBusinessConversion(BaseModel):
     legal_name: str = Field(min_length=2, max_length=240)
-    cnpj: str = Field(min_length=14, max_length=18)
+    cnpj: str | None = Field(default=None, min_length=14, max_length=18)
+    registration_country: Literal["BR", "US", "PT", "ES", "JP"] | None = None
+    registration_value: str | None = Field(default=None, min_length=4, max_length=40)
+    use_parent_registration: bool = False
 
 
 class TenantPreferencesUpdate(BaseModel):
@@ -122,7 +125,9 @@ class TenantMemberCreate(BaseModel):
 class TenantMemberInvitation(BaseModel):
     name: str = Field(min_length=2, max_length=180)
     email: str = Field(min_length=5, max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    document: str = Field(min_length=11, max_length=18)
+    document: str = Field(min_length=4, max_length=80)
+    document_country: Literal["BR", "US", "PT", "ES", "JP"] | None = None
+    document_type: Literal["BR_CPF", "PT_NIF", "PASSPORT", "ES_DNI", "ES_NIE", "RESIDENCE_CARD"] | None = None
     role: str = Field(default="member", pattern=r"^(member|auditor)$")
 
 

@@ -12,7 +12,7 @@ from auth_api.modules.sessions.session_schema import SessionRead
 from auth_api.modules.users.passwords import hash_password
 from auth_api.modules.users.user_entity import UserEntity
 from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
-from auth_api.modules.users.user_identifier_service import InvalidIdentifierError, add_identifier, validate_identifier
+from auth_api.modules.users.user_identifier_service import InvalidIdentifierError, add_identifier, validate_identifier, validate_personal_identifier
 from hmac import compare_digest, new as hmac_new
 from pydantic import BaseModel, Field, field_validator
 from shared_kernel.localization import normalize_country_code
@@ -175,6 +175,7 @@ async def internal_identity_match(
                 UserIdentifierEntity.deleted_at.is_(None),
                 UserIdentifierEntity.identifier_type == payload.identifier_type,
                 UserIdentifierEntity.issuing_country == "BR",
+                UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
             )
         ).all()
         return {"matches": any(compare_digest(item.lookup_hmac, digest) for item in identifiers)}
@@ -217,7 +218,7 @@ async def identity_summary(
         identifiers = select(UserIdentifierEntity).where(
             UserIdentifierEntity.user_id == user.id,
             UserIdentifierEntity.deleted_at.is_(None),
-            UserIdentifierEntity.verification_status != "legacy",
+            UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
         )
         if personal_only:
             identifiers = identifiers.where(UserIdentifierEntity.identifier_type != "BR_CNPJ")
@@ -400,7 +401,7 @@ async def prefer_my_identifier(
             UserEntity.deleted_at.is_(None),
             UserIdentifierEntity.id == identifier_id,
             UserIdentifierEntity.deleted_at.is_(None),
-            UserIdentifierEntity.verification_status != "legacy",
+            UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
         ).with_for_update(of=UserEntity))
         if user is None:
             raise HTTPException(status_code=404, detail="Identity document not found")
@@ -411,7 +412,7 @@ async def prefer_my_identifier(
 class AddMyIdentifier(BaseModel):
     issuing_country: str
     identifier_type: IdentityDocumentType
-    value: str
+    value: str = Field(min_length=4, max_length=80)
 
 
 @router.post("/me/identifiers", response_model=UserIdentifierRead, status_code=201)
@@ -419,10 +420,8 @@ async def add_my_identifier(
     payload: AddMyIdentifier, session: SessionRead = Depends(require_mfa_session),
 ) -> UserIdentifierRead:
     country = payload.issuing_country.strip().upper()
-    expected_country = {"BR_CPF": "BR", "BR_CNPJ": "BR", "PT_NIF": "PT", "JP_MY_NUMBER": "JP"}
-    if payload.identifier_type in expected_country and country != expected_country[payload.identifier_type]:
-        raise HTTPException(status_code=422, detail="Document type and issuing country do not match")
     try:
+        validate_personal_identifier(payload.identifier_type, payload.value, issuing_country=country)
         with SessionLocal.begin() as database:
             user = database.scalar(select(UserEntity).where(
                 UserEntity.email == session.subject,

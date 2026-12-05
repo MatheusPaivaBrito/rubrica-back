@@ -153,7 +153,11 @@ def _stamp_overlay(width: float, height: float, item: dict[str, Any]) -> BytesIO
             or organization.get("display_name")
             or ""
         )
-        registration_type = str(organization.get("registration_type") or "").replace("BR_", "")
+        registration_type = str(organization.get("registration_type") or "")
+        registration_type = {
+            "BR_CNPJ": "CNPJ", "US_EIN": "EIN", "PT_NIPC": "NIPC",
+            "ES_NIF_ENTITY": "NIF", "JP_CORPORATE_NUMBER": "Corporate Number",
+        }.get(registration_type, registration_type)
         registration_masked = str(organization.get("registration_masked") or "")
         canvas.setFont(bold_font, 7)
         canvas.drawString(left + 7, bottom + 41, _fit_text(legal_name, bold_font, 7, box_width - 14))

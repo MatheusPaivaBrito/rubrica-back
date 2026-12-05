@@ -53,11 +53,11 @@ def resolve_signing_profiles(user_ids: list[UUID]) -> dict[UUID, tuple[str, str 
     return profiles
 
 
-def invite_auth_user(*, name: str, email: str, document: str, locale: str, country: str) -> UUID:
+def invite_auth_user(*, name: str, email: str, document: str, locale: str, country: str, document_type: str | None = None) -> UUID:
     endpoint = f"{settings.AUTH_API_URL.rstrip('/')}/users/internal/invite"
     payload = json.dumps({
         "name": name, "email": email,
-        "identity_document_type": "BR_CPF" if country == "BR" else "NATIONAL_ID",
+        "identity_document_type": document_type or ("BR_CPF" if country == "BR" else "PASSPORT"),
         "identity_document_country": country,
         "identity_document_value": document,
         "preferred_locale": locale,

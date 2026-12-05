@@ -212,7 +212,7 @@ class SessionService:
                 ).where(
                     UserIdentifierEntity.user_id == user.id,
                     UserIdentifierEntity.deleted_at.is_(None),
-                    UserIdentifierEntity.verification_status != "legacy",
+                    UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
                     UserIdentifierEntity.identifier_type != "BR_CNPJ",
                 ).order_by(
                     (UserIdentifierEntity.id == user.preferred_identifier_id).desc(),

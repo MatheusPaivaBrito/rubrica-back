@@ -1160,7 +1160,7 @@ class DatabaseSignatureWorkflowService:
         with SessionLocal.begin() as db:
             tenant_service.require_role(db, tenant_id, actor_id, {"admin"})
             if not billing_service.custom_stamp_branding_enabled(db, tenant_id):
-                raise WorkflowError("Professional business plan with CNPJ required for stamp branding", 403)
+                raise WorkflowError("Professional business plan with a registered company required for stamp branding", 403)
             tenant = db.get(TenantEntity, tenant_id)
             if tenant is None:
                 raise WorkflowError("Tenant not found", 404)
@@ -1250,7 +1250,7 @@ class DatabaseSignatureWorkflowService:
             if request.stamp_placements and not billing_service.custom_stamp_placement_enabled(db, document.tenant_id):
                 raise WorkflowError("Active paid plan required for custom stamp placement", 403)
             if request.stamp_customization_snapshot and not billing_service.custom_stamp_branding_enabled(db, document.tenant_id):
-                raise WorkflowError("Professional business plan with CNPJ required for stamp branding", 403)
+                raise WorkflowError("Professional business plan with a registered company required for stamp branding", 403)
             if document.version != request.document_version or document.sha256 != request.document_sha256:
                 raise WorkflowError("Document changed after request creation", 409)
             request.status = RequestStatus.OPEN.value

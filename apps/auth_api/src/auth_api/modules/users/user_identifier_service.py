@@ -1,12 +1,18 @@
 from base64 import urlsafe_b64encode
 from hashlib import sha256
 from hmac import new as hmac_new
+import re
 from typing import Literal
 
 from cryptography.fernet import Fernet
 
 from auth_api.infrastructure.settings import settings
 from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
+
+from shared_kernel.identity_documents import (
+    PERSONAL_DOCUMENT_COUNTRIES,
+    PERSONAL_DOCUMENT_TYPES, normalize_brazilian_cnpj, valid_portuguese_tax_number, valid_spanish_personal_number,
+)
 
 
 IdentifierType = Literal[
@@ -20,6 +26,8 @@ IdentifierType = Literal[
     "TAX_ID",
     "OTHER",
     "JP_MY_NUMBER",
+    "ES_DNI",
+    "ES_NIE",
 ]
 
 ALIASES = {
@@ -51,15 +59,21 @@ def normalize_identifier(value: str) -> str:
     )
 
 
-def validate_identifier(identifier_type: str, value: str) -> str:
+def validate_identifier(identifier_type: str, value: str, *, issuing_country: str | None = None) -> str:
     normalized_type = normalize_identifier_type(identifier_type)
     normalized = normalize_identifier(value)
+    country = issuing_country.strip().upper() if issuing_country is not None else None
+    if country is not None and not re.fullmatch(r"[A-Z]{2}", country):
+        raise InvalidIdentifierError("Invalid issuing country")
+    expected = PERSONAL_DOCUMENT_COUNTRIES.get(normalized_type)
+    if country and expected and country != expected:
+        raise InvalidIdentifierError("Document type and issuing country do not match")
     if normalized_type == "JP_MY_NUMBER" and not settings.AUTH_JP_MY_NUMBER_ENABLED:
         raise InvalidIdentifierError("JP My Number is not enabled")
     if normalized_type == "BR_CPF":
         if (
             len(normalized) != 11
-            or not normalized.isdigit()
+            or not normalized.isascii() or not normalized.isdigit()
             or normalized == normalized[0] * 11
         ):
             raise InvalidIdentifierError("Invalid Brazilian CPF")
@@ -73,31 +87,34 @@ def validate_identifier(identifier_type: str, value: str) -> str:
             if (total * 10 % 11) % 10 != int(normalized[size]):
                 raise InvalidIdentifierError("Invalid Brazilian CPF")
     elif normalized_type == "BR_CNPJ":
-        if (
-            len(normalized) != 14
-            or not normalized.isdigit()
-            or normalized == normalized[0] * 14
-        ):
-            raise InvalidIdentifierError("Invalid Brazilian CNPJ")
-        weights = (
-            (5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2),
-            (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2),
-        )
-        for index, current_weights in enumerate(weights, start=12):
-            remainder = sum(
-                int(digit) * weight
-                for digit, weight in zip(
-                    normalized[:index], current_weights, strict=True
-                )
-            ) % 11
-            expected = 0 if remainder < 2 else 11 - remainder
-            if expected != int(normalized[index]):
-                raise InvalidIdentifierError("Invalid Brazilian CNPJ")
+        try:
+            return normalize_brazilian_cnpj(value)
+        except ValueError as exc:
+            raise InvalidIdentifierError(str(exc)) from exc
     elif normalized_type == "PT_NIF":
-        if len(normalized) != 9 or not normalized.isdigit():
-            raise InvalidIdentifierError("Invalid Portuguese NIF format")
+        if not valid_portuguese_tax_number(normalized):
+            raise InvalidIdentifierError("Invalid Portuguese NIF")
+    elif normalized_type in {"ES_DNI", "ES_NIE"}:
+        if not valid_spanish_personal_number(normalized_type, normalized):
+            raise InvalidIdentifierError("Invalid Spanish identity document")
+    elif country == "JP" and normalized_type == "RESIDENCE_CARD":
+        if not re.fullmatch(r"[A-Z0-9]{12}", normalized):
+            raise InvalidIdentifierError("Invalid Japanese residence card format")
     elif not 4 <= len(normalized) <= 80:
         raise InvalidIdentifierError("Invalid identity document format")
+    return normalized
+
+
+def validate_personal_identifier(identifier_type: str, value: str, *, issuing_country: str) -> str:
+    kind = normalize_identifier_type(identifier_type)
+    country = issuing_country.strip().upper()
+    normalized = validate_identifier(kind, value, issuing_country=country)
+    if kind == "JP_MY_NUMBER" and settings.AUTH_JP_MY_NUMBER_ENABLED:
+        return normalized
+    if kind not in PERSONAL_DOCUMENT_TYPES.get(country, {"PASSPORT"}):
+        raise InvalidIdentifierError("Personal document type is not accepted for the selected country")
+    if kind == "PASSPORT" and not normalized.isascii():
+        raise InvalidIdentifierError("Invalid passport number format")
     return normalized
 
 
@@ -115,7 +132,7 @@ def protect_identifier(value: str) -> tuple[str, str]:
 
 
 def masked_identifier(value: str) -> str:
-    visible = value[-4:]
+    visible = value[-3:] if len(value) == 4 else value[-4:]
     return f"{'•' * max(len(value) - 4, 4)}{visible}"
 
 
@@ -130,7 +147,7 @@ def add_identifier(
     ):
         raise InvalidIdentifierError("Invalid issuing country")
     normalized_type = normalize_identifier_type(identifier_type)
-    normalized = validate_identifier(normalized_type, value)
+    normalized = validate_identifier(normalized_type, value, issuing_country=normalized_country)
     encrypted, lookup = protect_identifier(normalized)
     item = UserIdentifierEntity(
         user_id=user_id,

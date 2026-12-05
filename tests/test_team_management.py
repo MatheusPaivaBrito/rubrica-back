@@ -1313,3 +1313,112 @@ def test_member_document_allowance_is_private_and_enforced_per_workspace(team_db
         account.usage_period_starts_at = DateTimeService.utc_now() + timedelta(seconds=1)
         account.files_uploaded_in_period = 0
     assert service.member_document_allowance(tenant_id, subject).used == 0
+
+
+@pytest.mark.parametrize(("country", "value", "kind", "currency"), [
+    ("US", "12-3456789", "US_EIN", "USD"),
+    ("PT", "501964843", "PT_NIPC", "EUR"),
+    ("ES", "B12345674", "ES_NIF_ENTITY", "EUR"),
+    ("JP", "8700110005901", "JP_CORPORATE_NUMBER", "JPY"),
+])
+def test_foreign_registration_prepares_separate_workspace_in_company_currency(team_db, monkeypatch, country, value, kind, currency):
+    from core_api.modules.tenant import business_upgrade_review as review
+    from core_api.modules.tenant.tenant_schema import TenantBusinessConversion
+
+    factory, source_id, _ = team_db
+    review.BusinessUpgradeReviewEntity.__table__.create(factory.kw["bind"], checkfirst=True)
+    monkeypatch.setattr(review, "SessionLocal", factory)
+    with factory.begin() as db:
+        source = db.get(TenantEntity, source_id)
+        source.kind, source.country_code, source.currency = "personal", "BR", "BRL"
+    subject = "member0@example.local"
+    payload = TenantBusinessConversion(legal_name="Foreign example", registration_country=country, registration_value=value)
+    request = review.request_review(source_id, payload, subject)
+    assert request.registration_type == kind and request.registration_country == country
+    assert value not in request.model_dump_json()
+    review.record_decision(request.id, "approved", "operator")
+    business_id = review.prepare_business_checkout(source_id, subject)
+    assert business_id != source_id
+    with factory() as db:
+        business = db.get(TenantEntity, business_id)
+        assert (business.kind, business.country_code, business.registration_country, business.currency) == ("business", country, country, currency)
+        assert (business.registration_type, business.registration_source) == (kind, "manual_review")
+        assert business.registration_value_encrypted and business.registration_lookup_hmac
+        assert value not in module.tenant_service._read(business, "admin").model_dump_json()
+        source = db.get(TenantEntity, source_id)
+        assert (source.kind, source.country_code, source.currency) == ("personal", "BR", "BRL")
+
+
+def test_japanese_branch_inherits_registration_without_duplicate_ciphertext_or_ownership(team_db, monkeypatch):
+    from core_api.modules.tenant import business_upgrade_review as review
+    from core_api.modules.tenant.tenant_identity import protect_company_identifier
+    from core_api.modules.tenant.tenant_schema import TenantBusinessConversion
+
+    factory, headquarters_id, _ = team_db
+    review.BusinessUpgradeReviewEntity.__table__.create(factory.kw["bind"], checkfirst=True)
+    monkeypatch.setattr(review, "SessionLocal", factory)
+    with factory.begin() as db:
+        headquarters = db.get(TenantEntity, headquarters_id)
+        headquarters.legal_name = "Synthetic Japanese Company"
+        headquarters.registration_country, headquarters.registration_type = "JP", "JP_CORPORATE_NUMBER"
+        headquarters.country_code, headquarters.currency = "JP", "JPY"
+        headquarters.registration_value_encrypted, headquarters.registration_lookup_hmac, headquarters.registration_masked = protect_company_identifier("JP", "8700110005901")
+    subject = "member0@example.local"
+    payload = TenantBusinessConversion(legal_name="Osaka Unit", registration_country="JP", use_parent_registration=True)
+    with pytest.raises(WorkflowError, match="Tenant access denied"):
+        review.request_review(headquarters_id, payload, "member1@example.local", branch=True)
+    with pytest.raises(WorkflowError, match="headquarters country"):
+        review.request_review(headquarters_id, payload.model_copy(update={"registration_country": "US"}), subject, branch=True)
+    request = review.request_review(headquarters_id, payload, subject, branch=True)
+    assert request.use_parent_registration and request.registration_type == "JP_CORPORATE_NUMBER"
+    assert review.request_review(headquarters_id, payload, subject, branch=True) == request
+    review.record_decision(request.id, "approved", "operator")
+    branch_id = review.prepare_business_checkout(headquarters_id, subject, branch_review_id=request.id)
+    with factory() as db:
+        branch, headquarters = db.get(TenantEntity, branch_id), db.get(TenantEntity, headquarters_id)
+        assert (branch.name, branch.legal_name, branch.parent_workspace_id) == ("Osaka Unit", headquarters.legal_name, headquarters_id)
+        assert (branch.registration_source, branch.registration_masked) == ("parent_workspace", headquarters.registration_masked)
+        assert branch.registration_value_encrypted is None and branch.registration_lookup_hmac is None
+        assert db.get(review.BusinessUpgradeReviewEntity, request.id).cnpj_encrypted is None
+
+
+def test_brazilian_branch_requires_its_own_registration(team_db, monkeypatch):
+    from core_api.modules.tenant import business_upgrade_review as review
+    from core_api.modules.tenant.tenant_schema import TenantBusinessConversion
+
+    factory, headquarters_id, _ = team_db
+    monkeypatch.setattr(review, "SessionLocal", factory)
+    payload = TenantBusinessConversion(legal_name="Unidade", registration_country="BR", use_parent_registration=True)
+    with pytest.raises(WorkflowError, match="Brazilian branch CNPJ"):
+        review.request_review(headquarters_id, payload, "member0@example.local", branch=True)
+
+
+def test_business_price_preview_uses_registration_country_without_changing_personal_price(team_db, monkeypatch):
+    from core_api.modules.billing import billing_service as billing
+    from core_api.modules.billing.billing_service import BillingService
+    from core_api.modules.billing.providers.fake_provider import FakeBillingProvider
+    from core_api.infrastructure.settings import settings
+
+    factory, source_id, _ = team_db
+    monkeypatch.setattr(billing, "SessionLocal", factory)
+    monkeypatch.setattr(settings, "BILLING_PROVIDER", "stripe")
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", "sk_test_synthetic")
+    monkeypatch.setattr(BillingService, "_price_for_currency", staticmethod(
+        lambda currency, product, interval: f"{currency}:{product}:{interval}"
+    ))
+
+    class Catalog:
+        def catalog_price(self, price_id):
+            currency, _, interval = price_id.split(":")
+            return {"active": True, "currency": currency.lower(), "unit_amount": 1234,
+                    "recurring": {"interval": interval, "interval_count": 1}}
+
+    monkeypatch.setattr(billing, "StripeBillingProvider", Catalog)
+    with factory.begin() as db:
+        source = db.get(TenantEntity, source_id)
+        source.kind, source.country_code = "personal", "BR"
+    service = BillingService(FakeBillingProvider())
+    prices = service.plan_prices(source_id, "member0@example.local", business_country="JP")
+    assert {(item.product_code, item.currency) for item in prices} == {
+        ("rubrica_base", "BRL"), ("rubrica_intermediate", "JPY"), ("rubrica_team", "JPY"),
+    }

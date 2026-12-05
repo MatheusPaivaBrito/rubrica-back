@@ -1,3 +1,4 @@
+from typing import Literal
 from fastapi import APIRouter, Depends, Header, Request, status
 from starlette.concurrency import run_in_threadpool
 from uuid import UUID
@@ -72,9 +73,10 @@ async def list_payments(
 @router.get("/tenants/{tenant_id}/plan-prices", response_model=list[BillingPlanPriceRead])
 def list_plan_prices(
     tenant_id: UUID,
+    business_country: Literal["BR", "US", "PT", "ES", "JP"] | None = None,
     context: AuthContext = Depends(require_permission("documents:read")),
 ) -> list[BillingPlanPriceRead]:
-    return billing_service.plan_prices(tenant_id, context.subject)
+    return billing_service.plan_prices(tenant_id, context.subject, business_country=business_country)
 
 
 @router.get("/tenants/{tenant_id}/document-allowance", response_model=MemberDocumentAllowanceRead)

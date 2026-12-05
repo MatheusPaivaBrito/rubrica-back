@@ -1087,3 +1087,40 @@ def test_ui_context_includes_only_own_masked_personal_document_when_requested(qa
         "document_type": None,
         "document_masked": None,
     }
+
+
+def test_migration_preserves_ciphertext_and_flags_inconsistent_old_issuers(qa):
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from auth_api.modules.users.user_identifier_entity import UserIdentifierEntity
+    from auth_api.modules.users.user_identifier_service import protect_identifier
+
+    path = Path(__file__).resolve().parents[1] / "apps/auth_api/alembic/versions/0015_identity_review.py"
+    spec = spec_from_file_location("identity_review_migration", path)
+    migration = module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    with SessionLocal.begin() as db:
+        ciphertext, lookup = protect_identifier("52998224725")
+        old = UserIdentifierEntity(
+            user_id=qa.users[0].id, issuing_country="JP", identifier_type="BR_CPF",
+            normalized_value_encrypted=ciphertext, lookup_hmac=lookup, masked_display="•••••••4725",
+        )
+        short_ciphertext, short_lookup = protect_identifier("A123")
+        short = UserIdentifierEntity(
+            user_id=qa.users[1].id, issuing_country="US", identifier_type="PASSPORT",
+            normalized_value_encrypted=short_ciphertext, lookup_hmac=short_lookup, masked_display="••••A123",
+        )
+        db.add_all([old, short])
+        db.flush()
+        # All data changes, including the migration itself, are rolled back after these assertions.
+        with Operations.context(MigrationContext.configure(db.connection())):
+            migration.upgrade()
+        db.refresh(old)
+        db.refresh(short)
+        assert (old.issuing_country, old.verification_status) == ("JP", "needs_review")
+        assert (old.normalized_value_encrypted, old.lookup_hmac) == (ciphertext, lookup)
+        assert (short.masked_display, short.verification_status) == ("••••123", "format_valid")
+        db.rollback()

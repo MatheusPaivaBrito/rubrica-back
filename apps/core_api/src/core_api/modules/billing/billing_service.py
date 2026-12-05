@@ -106,11 +106,13 @@ class BillingService:
     def account(self, tenant_id: UUID, subject: str) -> BillingAccountRead:
         return self._account(tenant_id, subject, {"admin"})
 
-    def plan_prices(self, tenant_id: UUID, subject: str) -> list[BillingPlanPriceRead]:
+    def plan_prices(self, tenant_id: UUID, subject: str, *, business_country: str | None = None) -> list[BillingPlanPriceRead]:
         with SessionLocal() as database:
             tenant_service.require_role(database, tenant_id, subject, {"admin"}, allow_over_limit=True)
             tenant = database.get(TenantEntity, tenant_id)
-            country = (tenant.country_code or "").strip() if tenant else ""
+            is_personal = getattr(tenant, "kind", None) == "personal"
+            country = ((getattr(tenant, "registration_country", None) if not is_personal else None)
+                       or (tenant.country_code if tenant else "") or "").strip()
             account = (
                 database.scalar(select(BillingAccountEntity).filter_by(tenant_id=tenant_id, deleted_at=None))
                 if getattr(tenant, "kind", None) == "business" and tenant.parent_workspace_id is None else None
@@ -123,26 +125,28 @@ class BillingService:
             return []
 
         currency = billing_currency_for_country(country)
+        company_currency = billing_currency_for_country(business_country) if business_country and is_personal else currency
         provider = StripeBillingProvider()
         requests = []
         for product_code in self.PLAN_FILE_LIMITS:
+            plan_currency = company_currency if product_code in self.BUSINESS_PRODUCT_CODES else currency
             for interval in ("month", "year"):
                 try:
-                    price_id = self._price_for_currency(currency, product_code, interval)
+                    price_id = self._price_for_currency(plan_currency, product_code, interval)
                 except WorkflowError:
                     continue
                 request = _catalog_workers.submit(provider.catalog_price, price_id)
-                requests.append((product_code, interval, request))
+                requests.append((product_code, interval, plan_currency, request))
         if branch_plan:
             try:
                 price_id = self._price_for_branch(currency, branch_plan)
             except WorkflowError:
                 pass
             else:
-                requests.append(("rubrica_branch", "month", _catalog_workers.submit(provider.catalog_price, price_id)))
+                requests.append(("rubrica_branch", "month", currency, _catalog_workers.submit(provider.catalog_price, price_id)))
 
         prices = []
-        for product_code, interval, request in requests:
+        for product_code, interval, currency, request in requests:
             try:
                 price = request.result()
             except stripe.StripeError:
@@ -515,7 +519,9 @@ class BillingService:
             tenant = database.get(TenantEntity, tenant_id, with_for_update=True)
             if tenant is None or tenant.deleted_at is not None:
                 raise WorkflowError("Tenant not found", 404)
-            if not (tenant.country_code or "").strip():
+            registration_country = tenant.registration_country if tenant.kind == "business" else None
+            country = (registration_country or tenant.country_code or "").strip()
+            if not country:
                 raise WorkflowError("Set the workspace country before opening checkout", 409)
             account = self._account_entity(database, tenant_id, lock=True)
             if account.complimentary_lifetime:
@@ -537,7 +543,7 @@ class BillingService:
                     "The selected plan is already active",
                     409,
                 )
-            currency = billing_currency_for_country(tenant.country_code.strip())
+            currency = billing_currency_for_country(country)
             if tenant.parent_workspace_id is not None:
                 if branch_review_id is None:
                     raise WorkflowError("Manage branch subscriptions from the parent workspace", 409)
@@ -1586,7 +1592,7 @@ class BillingService:
         return bool(
             tenant
             and tenant.kind == "business"
-            and tenant.registration_type == "BR_CNPJ"
+            and tenant.registration_type
             and tenant.registration_masked
             and BillingService.entitlement_enabled(
                 database, tenant_id, CUSTOM_STAMP_BRANDING

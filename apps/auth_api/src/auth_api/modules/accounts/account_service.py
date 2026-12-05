@@ -51,7 +51,7 @@ class AccountService:
             if not user.is_active and not database.scalar(select(UserIdentifierEntity.id).where(
                 UserIdentifierEntity.user_id == user.id,
                 UserIdentifierEntity.identifier_type != "BR_CNPJ",
-                UserIdentifierEntity.verification_status != "legacy",
+                UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
                 UserIdentifierEntity.deleted_at.is_(None),
             ).limit(1)):
                 add_identifier(
@@ -132,7 +132,7 @@ class AccountService:
             token = self._issue_token(database, user, prior_purpose, settings.AUTH_EMAIL_VERIFICATION_TTL_SECONDS)
         self._send_verification(
             user.email, token, name=user.name, locale=user.preferred_locale,
-            country_required=prior_purpose == "verify_member_email" and not user.country_code,
+            country_required=prior_purpose in {"verify_member_email", "verify_signer_email"} and not user.country_code,
             identity_required=prior_purpose == "verify_signer_email",
         )
 
@@ -152,7 +152,7 @@ class AccountService:
                 database.flush()
                 database.add(UserRoleEntity(user_id=user.id, role="signature_operator"))
             token = self._issue_token(database, user, "verify_signer_email", settings.AUTH_EMAIL_VERIFICATION_TTL_SECONDS)
-        self._send_verification(user.email, token, name=user.name, locale=user.preferred_locale, identity_required=True)
+        self._send_verification(user.email, token, name=user.name, locale=user.preferred_locale, identity_required=True, country_required=not user.country_code)
         return InternalMemberInvitationResult(user_id=str(user.id), email=user.email, activation_sent=True)
 
     def verify_email(self, raw_token: str, new_password: str, *, identity_document_type: str | None = None, identity_document_country: str | None = None, identity_document_value: str | None = None, country_code: str | None = None) -> None:
@@ -163,15 +163,24 @@ class AccountService:
                 raise InvalidAccountTokenError
             if token.purpose == "verify_signer_email":
                 if not identity_document_type or not identity_document_country or not identity_document_value:
-                    raise AccountConflictError("CPF is required to activate a signer account")
-                add_identifier(database, user_id=user.id, issuing_country=identity_document_country, identifier_type=identity_document_type, value=identity_document_value)
+                    raise AccountConflictError("A personal identity document is required to activate a signer account")
+                # Older activation links only supplied the issuing country.
+                country_code = country_code or identity_document_country
+                existing_document = database.scalar(select(UserIdentifierEntity.id).where(
+                    UserIdentifierEntity.user_id == user.id,
+                    UserIdentifierEntity.identifier_type != "BR_CNPJ",
+                    UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
+                    UserIdentifierEntity.deleted_at.is_(None),
+                ).limit(1))
+                if not existing_document:
+                    add_identifier(database, user_id=user.id, issuing_country=identity_document_country, identifier_type=identity_document_type, value=identity_document_value)
             if token.purpose == "verify_member_email":
                 if not (user.country_code or country_code):
                     raise AccountConflictError("Account country is required for activation")
                 if not database.scalar(select(UserIdentifierEntity.id).where(
                     UserIdentifierEntity.user_id == user.id,
                     UserIdentifierEntity.identifier_type != "BR_CNPJ",
-                    UserIdentifierEntity.verification_status != "legacy",
+                    UserIdentifierEntity.verification_status.notin_(("legacy", "needs_review")),
                     UserIdentifierEntity.deleted_at.is_(None),
                 ).limit(1)):
                     raise AccountConflictError("Personal identity document is required for activation")

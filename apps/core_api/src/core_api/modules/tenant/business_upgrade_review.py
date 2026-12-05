@@ -1,10 +1,11 @@
 from datetime import datetime
-from typing import Literal
+from hashlib import sha256
 from secrets import token_urlsafe
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Uuid, func, select
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Uuid, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -13,9 +14,10 @@ from core_api.modules.billing.billing_entity import BillingAccountEntity
 from core_api.modules.billing.plan_catalog import PROFESSIONAL, TEAM
 from core_api.modules.signature_request.workflow_service import WorkflowError
 from core_api.modules.tenant.tenant_entity import TenantEntity, TenantMemberEntity
-from core_api.modules.tenant.tenant_identity import InvalidBusinessIdentifierError, protect_cnpj
+from core_api.modules.tenant.tenant_identity import InvalidBusinessIdentifierError, protect_cnpj, protect_company_identifier
 from core_api.modules.tenant.tenant_schema import TenantBusinessConversion
 from core_api.modules.tenant.tenant_service import billing_currency_for_country, tenant_service
+from shared_kernel.identity_documents import COMPANY_DOCUMENT_TYPES
 from shared_kernel.time.datetime_service import DateTimeService
 
 
@@ -27,9 +29,12 @@ class BusinessUpgradeReviewEntity(BaseEntity):
     business_tenant_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey("tenants.id"), unique=True)
     requested_by: Mapped[str] = mapped_column(String(255))
     legal_name: Mapped[str] = mapped_column(String(240))
-    cnpj_encrypted: Mapped[str] = mapped_column(String(512))
+    cnpj_encrypted: Mapped[str | None] = mapped_column(String(512))
     cnpj_lookup: Mapped[str] = mapped_column(String(64))
     cnpj_masked: Mapped[str] = mapped_column(String(40))
+    registration_country: Mapped[str] = mapped_column(String(2), server_default="BR", nullable=False)
+    registration_type: Mapped[str] = mapped_column(String(32), server_default="BR_CNPJ", nullable=False)
+    use_parent_registration: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     status: Mapped[str] = mapped_column(String(16))
     reviewed_by: Mapped[str | None] = mapped_column(String(255))
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -39,6 +44,9 @@ class BusinessUpgradeReviewRead(BaseModel):
     id: UUID
     legal_name: str
     cnpj_masked: str
+    registration_country: str = "BR"
+    registration_type: str = "BR_CNPJ"
+    use_parent_registration: bool = False
     status: Literal["pending", "approved", "rejected"]
     business_tenant_id: UUID | None = None
     workspace_active: bool = False
@@ -58,11 +66,33 @@ def request_review(
             require_branch_plan(db, tenant)
         elif tenant is None or tenant.kind != "personal":
             raise WorkflowError("Request a new business workspace from your personal workspace", 409)
-        try:
-            encrypted, lookup, masked = protect_cnpj(payload.cnpj)
-        except InvalidBusinessIdentifierError as exc:
-            raise WorkflowError(str(exc), 422) from exc
-        if db.scalar(select(TenantEntity.id).where(
+        name = payload.legal_name.strip()
+        if len(name) < 2:
+            raise WorkflowError("Enter the legal name of the business", 422)
+        if payload.cnpj and (payload.registration_value or payload.use_parent_registration or payload.registration_country not in (None, "BR")):
+            raise WorkflowError("Provide a single business identifier", 422)
+        country = payload.registration_country or ("BR" if payload.cnpj else tenant.registration_country or tenant.country_code)
+        inherited = payload.use_parent_registration
+        if branch and country != tenant.registration_country:
+            raise WorkflowError("Use the headquarters country for this branch", 422)
+        if inherited:
+            if not branch or payload.registration_value or not tenant.registration_value_encrypted or not tenant.registration_lookup_hmac:
+                raise WorkflowError("An approved headquarters identifier is required", 422)
+            country = tenant.registration_country
+            if country == "BR":
+                raise WorkflowError("Enter the Brazilian branch CNPJ", 422)
+            encrypted, masked = None, tenant.registration_masked
+            # This key deduplicates requests for the same unit name, not company identities.
+            lookup = sha256(f"parent-registration:{tenant.id}:{name.casefold()}".encode()).hexdigest()
+        else:
+            value = payload.registration_value or payload.cnpj
+            if country not in COMPANY_DOCUMENT_TYPES or not value:
+                raise WorkflowError("Enter the business identifier for the selected country", 422)
+            try:
+                encrypted, lookup, masked = protect_cnpj(value) if country == "BR" else protect_company_identifier(country, value)
+            except InvalidBusinessIdentifierError as exc:
+                raise WorkflowError(str(exc), 422) from exc
+        if not inherited and db.scalar(select(TenantEntity.id).where(
             TenantEntity.registration_lookup_hmac == lookup, TenantEntity.deleted_at.is_(None)
         ).limit(1)) is not None:
             raise WorkflowError("Request access from the administrator of the existing business workspace", 409)
@@ -73,7 +103,6 @@ def request_review(
         if branch:
             query = query.where(BusinessUpgradeReviewEntity.cnpj_lookup == lookup)
         review = db.scalar(query.with_for_update())
-        name = payload.legal_name.strip()
         if review is not None and review.status != "rejected":
             if review.cnpj_lookup != lookup or review.legal_name != name:
                 raise WorkflowError("A different business review is already open", 409)
@@ -86,6 +115,9 @@ def request_review(
         review.cnpj_encrypted = encrypted
         review.cnpj_lookup = lookup
         review.cnpj_masked = masked
+        review.registration_country = country
+        review.registration_type = COMPANY_DOCUMENT_TYPES[country]
+        review.use_parent_registration = inherited
         review.status = "pending"
         review.reviewed_by = None
         review.reviewed_at = None
@@ -115,11 +147,11 @@ def record_decision(review_id: UUID, decision: Literal["approved", "rejected"], 
             ).with_for_update())
             if review is None or review.status != "pending":
                 raise WorkflowError("Pending business review was not found", 404)
-            if decision == "approved" and db.scalar(select(TenantEntity.id).where(
+            if decision == "approved" and not review.use_parent_registration and db.scalar(select(TenantEntity.id).where(
                 TenantEntity.registration_lookup_hmac == review.cnpj_lookup,
                 TenantEntity.deleted_at.is_(None),
             ).limit(1)) is not None:
-                raise WorkflowError("The CNPJ already belongs to a business workspace", 409)
+                raise WorkflowError("The identifier already belongs to a business workspace", 409)
             review.status = decision
             review.reviewed_by = operator
             review.reviewed_at = DateTimeService.utc_now()
@@ -127,7 +159,7 @@ def record_decision(review_id: UUID, decision: Literal["approved", "rejected"], 
                 "review_id": str(review.id), "decision": decision,
             })
     except IntegrityError as exc:
-        raise WorkflowError("The CNPJ already has an approved business review", 409) from exc
+        raise WorkflowError("The identifier already has an approved business review", 409) from exc
 
 
 def require_branch_plan(db, tenant: TenantEntity | None) -> str:
@@ -198,31 +230,33 @@ def prepare_business_checkout(source_id: UUID, subject: str, *, branch_review_id
             if existing.status != "pending_billing":
                 raise WorkflowError("Use the business workspace to manage this subscription", 409)
             return existing.id
-        if not source.country_code:
-            raise WorkflowError("Set the workspace country before opening checkout", 409)
-        if db.scalar(select(TenantEntity.id).where(
+        country = review.registration_country or "BR"
+        inherited = review.use_parent_registration
+        if inherited and (branch_review_id is None or source.registration_country != country or not source.registration_lookup_hmac):
+            raise WorkflowError("The headquarters identifier needs operator review", 409)
+        if not inherited and db.scalar(select(TenantEntity.id).where(
             TenantEntity.registration_lookup_hmac == review.cnpj_lookup,
             TenantEntity.deleted_at.is_(None),
         ).limit(1)) is not None:
             raise WorkflowError("Request access from the administrator of the existing business workspace", 409)
         business = TenantEntity(
             name=review.legal_name[:160],
-            legal_name=review.legal_name,
+            legal_name=source.legal_name if inherited else review.legal_name,
             slug=token_urlsafe(18),
             status="pending_billing",
             kind="business",
             parent_workspace_id=source.id if branch_review_id is not None else None,
-            country_code=source.country_code,
+            country_code=country,
             default_locale=source.default_locale,
             timezone=source.timezone,
-            currency=billing_currency_for_country(source.country_code),
-            registration_country="BR",
-            registration_type="BR_CNPJ",
-            registration_value_encrypted=review.cnpj_encrypted,
-            registration_lookup_hmac=review.cnpj_lookup,
-            registration_masked=review.cnpj_masked,
+            currency=billing_currency_for_country(country),
+            registration_country=country,
+            registration_type=source.registration_type if inherited else review.registration_type,
+            registration_value_encrypted=None if inherited else review.cnpj_encrypted,
+            registration_lookup_hmac=None if inherited else review.cnpj_lookup,
+            registration_masked=source.registration_masked if inherited else review.cnpj_masked,
             registration_verification_status="format_valid",
-            registration_source="manual_review",
+            registration_source="parent_workspace" if inherited else "manual_review",
         )
         db.add(business)
         db.flush()

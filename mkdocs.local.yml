@@ -33,6 +33,7 @@ nav:
   - Produto:
       - Assinatura e-CNPJ: ecnpj-signing.md
       - Cobrança e e-mail: billing-and-email.md
+      - Documentos de identificação: identity-documents.md
       - Contato e busca: contact-and-search.md
 plugins: []
 extra_css:
