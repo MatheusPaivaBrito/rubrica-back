@@ -212,13 +212,13 @@ def test_seed_rejects_unavailable_monthly_catalog_before_creating_customer(strip
     assert (client.customer_creates, client.subscription_creates) == (0, 0)
 
 
-@pytest.mark.parametrize("reset_addons", [False, True])
-def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreated(stripe_fixture, reset_addons):
+@pytest.mark.parametrize(("reset_addons", "seat_price"), [(False, "price_seat"), (True, "price_seat"), (True, "price_archived_seat")])
+def test_seed_relinks_the_same_stripe_subscription_after_local_rows_are_recreated(stripe_fixture, reset_addons, seat_price):
     session, client, workspace = stripe_fixture
     original_id = workspace(TEAM, branch=True)
     seed.seed_stripe_subscriptions((original_id,))
     client.subscription["items"]["data"].extend([
-        {"id": "si_seat", "price": client.get_price("price_seat"), "quantity": 5},
+        {"id": "si_seat", "price": client.get_price(seat_price), "quantity": 5},
         {"id": "si_docs", "price": client.get_price("price_document_pack"), "quantity": 20},
     ])
 

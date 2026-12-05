@@ -62,7 +62,7 @@ def _eligible(tenant, account) -> bool:
     )
 
 
-def _matches_monthly_items(subscription, price_id: str, currency: str, plan: str) -> bool:
+def _matches_monthly_items(subscription, price_id: str, currency: str, plan: str, *, resetting: bool = False) -> bool:
     collection = subscription.get("items") or {}
     expected = {price_id: 1}
     if plan in BillingService.BUSINESS_PRODUCT_CODES:
@@ -74,6 +74,8 @@ def _matches_monthly_items(subscription, price_id: str, currency: str, plan: str
     for item in collection.get("data") or []:
         price = item.get("price") or {}
         item_price = price.get("id")
+        if resetting and item_price != price_id:
+            continue
         quantity = item.get("quantity")
         recurring = price.get("recurring") or {}
         if (
@@ -139,7 +141,7 @@ def _link_subscription(db, client, tenant, account, *, reset_addons: bool) -> No
         or subscription.get("status") != "active"
     ):
         raise RuntimeError(f"No matching active Stripe test subscription was found for {tenant.slug}.")
-    if not _matches_monthly_items(subscription, price_id, currency, plan):
+    if not _matches_monthly_items(subscription, price_id, currency, plan, resetting=reset_addons):
         raise RuntimeError(f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}.")
     if reset_addons:
         subscription = _reset_subscription_addons(client, subscription, price_id, currency, plan)
@@ -183,7 +185,7 @@ def _reset_subscription_addons(client, subscription, base_price: str, currency: 
         if (
             refreshed.id != subscription.id or refreshed.get("livemode") is not False
             or refreshed.get("customer") != subscription.get("customer") or refreshed.get("pending_update")
-            or not _matches_monthly_items(refreshed, base_price, currency, plan)
+            or not _matches_monthly_items(refreshed, base_price, currency, plan, resetting=True)
         ):
             raise RuntimeError("Stripe has not cleared the pending staging subscription update.")
         subscription = refreshed
