@@ -142,7 +142,16 @@ def _link_subscription(db, client, tenant, account, *, reset_addons: bool) -> No
     ):
         raise RuntimeError(f"No matching active Stripe test subscription was found for {tenant.slug}.")
     if not _matches_monthly_items(subscription, price_id, currency, plan, resetting=reset_addons):
-        raise RuntimeError(f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}.")
+        items = subscription.get("items") or {}
+        observed = [
+            f"{(item.get('price') or {}).get('id')} x{item.get('quantity')}"
+            for item in items.get("data") or []
+        ]
+        raise RuntimeError(
+            f"Stripe test subscription items differ from the configured monthly catalog for {tenant.slug}. "
+            f"Expected base: {price_id} ({plan}, {currency}, branch={tenant.parent_workspace_id is not None}). "
+            f"Observed: {', '.join(observed)}. Reset extras: {reset_addons}; more items: {bool(items.get('has_more'))}."
+        )
     if reset_addons:
         subscription = _reset_subscription_addons(client, subscription, price_id, currency, plan)
     invoice = subscription.get("latest_invoice") or {}
